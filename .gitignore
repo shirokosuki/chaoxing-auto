@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+
+# Build
+/build/*
+dist/
+*.spec
+!/build/build.py
+!/build/chaoxing_auto.spec
+!/build/rthook_playwright.py
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Logs
+logs/
+*.log
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Config
+config.yaml
+.env
+
+# Runtime data (cookies/caches/db/selections - never commit)
+data/
+
+tmp/
+
+bot_sannysoft.png
+
+# Local page captures and diagnostics
+/tests/*.html
+/tests/*.har
+/tests/*.png
+.env.*
+*.db-shm
+*.db-wal

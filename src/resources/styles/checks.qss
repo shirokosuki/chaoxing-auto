@@ -1,0 +1,12 @@
+QCheckBox::indicator, QTreeView::indicator, QListWidget::indicator {
+    width: 18px;
+    height: 18px;
+    image: url("__ICONS__/check-off.svg");
+}
+QCheckBox::indicator:checked, QTreeView::indicator:checked, QListWidget::indicator:checked {
+    image: url("__ICONS__/check-on.svg");
+}
+QCheckBox::indicator:indeterminate, QTreeView::indicator:indeterminate,
+QListWidget::indicator:indeterminate {
+    image: url("__ICONS__/check-partial.svg");
+}
