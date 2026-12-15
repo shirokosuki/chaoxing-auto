@@ -27,7 +27,7 @@ def check(c, m):
 
 
 def block_non_document(route):
-    if route.request.resource_type == "document":
+    if route.request.resource_type == "document" and route.request.url.startswith("file:"):
         route.continue_()
     else:
         route.abort()
@@ -37,7 +37,7 @@ def main():
     html_uri = (Path(__file__).parent / "fixtures/sample_task.html").as_uri()
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
-        page = browser.new_page()
+        page = browser.new_page(offline=True, service_workers="block")
         page.route("**/*", block_non_document)
         page.goto(html_uri, wait_until="domcontentloaded", timeout=30000)
 

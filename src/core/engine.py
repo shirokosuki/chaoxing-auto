@@ -108,6 +108,7 @@ class AutomationEngine(QObject):
 
     @Slot()
     def _reset_course_scope(self):
+        self.video.scopes.clear()
         self._prepared = []
         self._prepared_account = ""
         signals.assignments_loaded.emit([])
@@ -477,13 +478,87 @@ class AutomationEngine(QObject):
 
     def invalidate_video_login(self):
         """重新登录可能换号，清除旧账号可执行的作业快照，用户勾选保持原样。"""
+        self.video.scopes.clear()
         if self._prepared:
             self._prepared = []
             self._before_video = EngineState.IDLE
             signals.assignments_loaded.emit([])
 
+    @staticmethod
+    def video_ai_ready():
+        from src.video.chapter_ai import configured
+        return configured()
+
+    def _chapter_store(self, course):
+        from src.video.chapter_store import ChapterStore
+        scope = course.get("scope")
+        if scope in self.video.scopes and not self.running:
+            return ChapterStore(self._get_db(), scope)
+
+    def video_save_options(self, course, options):
+        import sqlite3
+        store = self._chapter_store(course)
+        if not store:
+            return False
+        try:
+            store.save_options(options)
+        except sqlite3.Error:
+            return False
+        return True
+
+    def video_task_detail(self, course, key):
+        import sqlite3
+        store = self._chapter_store(course)
+        try:
+            return store.detail(key) if store else {}
+        except (ValueError, sqlite3.Error):
+            return {}
+
+    def video_task_action(self, course, key, action, answers=None, revision=""):
+        import sqlite3
+        from src.video.batch import prepare_task
+        from src.video.chapter_store import settings
+        from src.video.models import NeedsUser
+        store = self._chapter_store(course)
+        if not store:
+            return False
+        try:
+            row = store.detail(key)
+            options = settings(course.get("ai") or {})
+            selection = prepare_task(dict(key=key, action=action, type=row.get("type"), state=row.get("state"),
+                                          answers=answers, revision=revision), store, options)
+        except (NeedsUser, sqlite3.Error, KeyError, ValueError, TypeError):
+            return False
+        task = dict(key=key, selection=selection)
+        request = dict(course, ai=options)
+        job = partial(self.video.start, request, hidden=False, muted=True, task=task)
+        return self._launch(job, video=True)
+
+    def video_batch(self, course, requests, *, muted=True):
+        """一次任务只打开一个浏览器。开始前固定本次选择和每份测验的确认内容。"""
+        import sqlite3
+        from src.video.batch import prepare_batch
+        from src.video.chapter_store import settings
+        from src.video.models import NeedsUser
+        from src.video.storage import VideoStore
+        store = self._chapter_store(course)
+        if not store or not requests:
+            return False
+        try:
+            saved = VideoStore(store.db).load(store.scope)
+            issues = {(r["section_id"], r["item_id"]): r for r in saved.get("pending", [])}
+            stored = store.options()
+            enabled = {k: v and stored[k] for k, v in settings(course.get("ai") or {}).items()}
+            batch = prepare_batch(requests, issues, store, enabled)
+        except (NeedsUser, sqlite3.Error, KeyError, ValueError, TypeError):
+            return False
+        selected = dict(course, ai=enabled)
+        job = partial(self.video.start, selected, hidden=False, muted=muted, batch=batch)
+        return self._launch(job, video=True)
+
     def video_start(self, course, *, hidden=True, muted=True):
-        action = partial(self.video.start, dict(course), hidden=hidden, muted=muted)
+        request = dict(course, ai=dict(course.get("ai", {})))
+        action = partial(self.video.start, request, hidden=hidden, muted=muted)
         return self._launch(action, video=True)
 
     def video_retry(self, course, targets, *, muted=True):
@@ -491,7 +566,8 @@ class AutomationEngine(QObject):
         keys = tuple(dict.fromkeys((section, item) for section, item in targets if section))
         if not keys:
             return False
-        action = partial(self.video.start, dict(course), hidden=False, muted=muted, targets=keys)
+        request = dict(course, ai=dict(course.get("ai", {})))
+        action = partial(self.video.start, request, hidden=False, muted=muted, targets=keys)
         return self._launch(action, video=True)
 
     def _perform_video(self, action):

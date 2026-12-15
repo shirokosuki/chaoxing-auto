@@ -10,6 +10,8 @@ import json
 import hashlib
 import sqlite3
 import threading
+from contextlib import closing
+from uuid import uuid4
 from pathlib import Path
 from typing import Optional, List, Dict
 
@@ -65,6 +67,23 @@ CREATE TABLE IF NOT EXISTS video_progress (
     scope TEXT PRIMARY KEY NOT NULL,
     state TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chapter_preferences (
+    scope TEXT PRIMARY KEY NOT NULL, settings TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chapter_tasks (
+    scope TEXT NOT NULL, task TEXT NOT NULL, detail TEXT NOT NULL,
+    PRIMARY KEY(scope, task)
+);
+CREATE TABLE IF NOT EXISTS chapter_drafts (
+    scope TEXT NOT NULL, task TEXT NOT NULL, revision TEXT NOT NULL, content TEXT NOT NULL,
+    PRIMARY KEY(scope, task, revision)
+);
+CREATE TABLE IF NOT EXISTS chapter_sends (
+    scope TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+    task TEXT NOT NULL, revision TEXT NOT NULL, result TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(scope, kind, target)
+);
 """
 
 
@@ -91,6 +110,13 @@ class Database:
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         with self._lock:
+            tables = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if tables and "chapter_sends" not in tables and self.db_path != ":memory:":
+                backup = Path(self.db_path + ".pre-1.3.0.bak")
+                if backup.exists():
+                    backup = backup.with_name(backup.name + "." + uuid4().hex)
+                with closing(sqlite3.connect(backup)) as destination:
+                    self.conn.backup(destination)
             self.conn.executescript(SCHEMA)
             self.conn.commit()
 

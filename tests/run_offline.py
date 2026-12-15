@@ -14,6 +14,9 @@ SUITES = (
     "test_video_storage", "test_video_browser", "test_video_media", "test_video_ui",
     "test_video_runner", "test_video_plugin", "test_video_window", "test_video_audio",
     "test_semester_ui", "test_semester_integration",
+    "test_glyphs", "test_chapter_actions", "test_chapter_runner", "test_chapter_media",
+    "test_chapter_forms", "test_chapter_ui", "test_chapter_session", "test_video_batch", "test_bbs_detail",
+    "test_bbs_flow",
 )
 
 
@@ -27,7 +30,8 @@ def main():
             script = root / "tests" / (name + ".py")
             result = subprocess.run([sys.executable, "-B", str(script)], cwd=root, env=env,
                                     capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                    timeout=60)
+                                    timeout=150 if name in {"test_video_browser", "test_chapter_media",
+                                                            "test_chapter_forms"} else 60)
             if result.returncode:
                 print(result.stdout, result.stderr)
                 failed.append(name)

@@ -50,6 +50,226 @@ class PluginTests(unittest.TestCase):
         with self.assertRaises(AccountChanged):
             self.plugin.start(c)
 
+    def test_scoped_switches_and_one_time_skip_do_not_change_preferences(self):
+        options = dict(popup=True, quiz=True, discussion=False, auto_submit=True)
+        self.assertFalse(self.eng.video_save_options(self.course, options))
+        self.plugin.sync()
+        selection = self.lists[-1][0]
+        self.assertFalse(any(selection["ai"].values()))
+        self.assertTrue(self.eng.video_save_options(selection, options))
+        self.plugin.sync()
+        current = self.lists[-1][0]
+        self.assertEqual(current["ai"], options)
+        with patch("src.video.plugin.ChaoxingBrowser") as browser, patch(
+                "src.video.chapter_ai.create_provider") as provider:
+            web = browser.return_value
+            web.page.is_closed.return_value = False
+            web.chapters.return_value = [Chapter("1", "绪论")]
+            web.items.return_value = [Item("q", "判断题", "quiz", resource="Q")]
+            self.plugin.start(dict(current,ai={}))
+            provider.assert_not_called()
+            self.assertEqual(self.status[-1]["tasks"][0]["state"], "off")
+            self.assertFalse(self.plugin.run.popup_enabled)
+            self.assertEqual(self.plugin.run.tasks.store.options(), options)
+        self.plugin.cleanup()
+        self.ctx.cookies.return_value = [dict(name="_uid", value="30")]
+        self.plugin.sync()
+        self.assertFalse(any(self.lists[-1][0]["ai"].values()))
+        self.assertFalse(self.eng.video_save_options(current, {}))
+        self.assertEqual(self.eng.video_task_detail(current, self.status[-1]["tasks"][0]["key"]), {})
+
+    def test_engine_confirms_only_one_saved_revision(self):
+        from test_chapter_actions import Form, form_data, QUIZ, CHAPTER
+        self.plugin.sync()
+        selected = self.lists[-1][0]
+        selected["ai"]["quiz"] = True
+        self.assertTrue(self.eng.video_save_options(selected, selected["ai"]))
+        form = Form(form_data(remaining=1))
+        with patch("src.video.plugin.ChaoxingBrowser") as browser, patch(
+                "src.video.chapter_quiz.ChapterQuiz", return_value=form), patch(
+                "src.video.plugin.ChapterAI") as ai, patch.object(
+                self.eng, "_launch", side_effect=lambda job, **kw: self.eng._perform_video(job) or True):
+            web = browser.return_value
+            web.page.is_closed.return_value = False
+            web.chapters.return_value = [CHAPTER]
+            web.items.return_value = [QUIZ]
+            ai.return_value.answer.return_value = "A"
+            self.eng.video_start(selected)
+            key = self.status[-1]["tasks"][0]["key"]
+            detail = self.eng.video_task_detail(selected, key)
+            self.assertEqual(detail["state"], "confirm")
+            self.assertEqual(form.count, 0)
+            self.assertFalse(self.eng.video_task_action(selected,key,"confirm",{"0":"B"},"wrong"))
+            self.assertTrue(self.eng.video_task_action(selected,key,"confirm",{"0":"B"},detail["revision"]))
+            self.assertEqual(form.filled, {"0":"B"})
+            self.assertEqual(form.count, 1)
+            self.assertFalse(self.eng.video_task_action(selected,key,"confirm",{"0":"B"},detail["revision"]))
+            self.assertEqual(self.status[-1]["tasks"][0]["state"], "submitted")
+            self.assertEqual(self.status[-1]["status"], "测验已提交")
+            ai.return_value.answer.assert_called_once()
+
+    def test_sync_migrates_drafts_and_reconciles_duplicate_records(self):
+        from src.video.chapter_store import ChapterStore, digest
+        store = ChapterStore(self.eng._db, self.scope)
+        legacy = dict(key=digest("quiz", "x"), section_id="s", item_id="x", type="quiz",
+                      state="confirm", revision="old", questions=[{"id":"q","answer":"B"}])
+        store.save(legacy)
+        pending = [dict(section_id="s", item_id="x", kind="other"),
+                   dict(section_id="s", item_id="x", kind="manual", task_type="video"),
+                   dict(section_id="different", item_id="x", kind="other")]
+        VideoStore(self.eng._db).save(self.scope, dict(pending=pending))
+        self.plugin.sync()
+        current = self.lists[-1][0]
+        self.assertFalse(current["ai"]["auto_submit"])
+        self.assertEqual(current["saved"]["pending"], pending[1:])
+        self.assertEqual(current["saved"]["tasks"][0]["state"], "pending")
+        self.assertNotIn("questions", self.eng.video_task_detail(current, legacy["key"]))
+
+    def test_sync_restores_unsent_optional_discussion_for_explicit_retry_only(self):
+        from src.video.chapter_store import ChapterStore, digest
+        from test_chapter_actions import Form, CHAPTER
+        store = ChapterStore(self.eng._db, self.scope)
+        store.save_options(dict(discussion=True, auto_submit=True))
+        topic = Item("entry", "示例话题", "discussion", resource="target", bbs=True, bbs_optional=True)
+        key = digest("discussion", topic.resource)
+        row = dict(key=key, section_id=CHAPTER.key, item_id=topic.key, type="discussion",
+                   state="unknown", target=topic.resource, title=topic.title, bbs_optional=True,
+                   reason="无法核实平台状态，请稍后复查。", recovered_aliases=["old1", "old2"])
+        store.save(row)
+        other = ChapterStore(self.eng._db, digest("另一班级"))
+        other.save(row)
+        self.plugin.sync()
+        course = self.lists[-1][0]
+        task, = course["saved"]["tasks"]
+        self.assertEqual(task["state"], "pending")
+        self.assertEqual(task["recovered_aliases"], row["recovered_aliases"])
+        self.assertEqual(other.detail(key), row)
+        self.assertEqual(store.migrate_unsent_discussions(), 0)
+        form = Form(dict(id=topic.resource, topic=topic.title, status="open"))
+        form.result = "replied"
+        with patch("src.video.plugin.ChaoxingBrowser") as browser, patch(
+                "src.video.discussion.Discussion", return_value=form), patch(
+                "src.video.plugin.ChapterAI") as ai, patch.object(
+                self.eng, "_launch", side_effect=lambda job, **kw: self.eng._perform_video(job) or True):
+            web = browser.return_value
+            web.page.is_closed.return_value = False
+            web.chapters.return_value = [CHAPTER]
+            web.items.return_value = [topic]
+            ai.return_value.discussion.return_value = "示例回复。"
+            self.eng.video_start(course)
+            ai.return_value.discussion.assert_not_called()
+            self.assertEqual(form.count, 0)
+            self.assertTrue(self.eng.video_task_action(course, key, "retry"))
+            ai.return_value.discussion.assert_called_once_with(topic.title)
+            self.assertEqual(form.count, 1)
+            self.assertEqual(store.detail(key)["state"], "replied")
+            self.plugin.sync()
+            self.assertFalse(self.eng.video_task_action(course, key, "retry"))
+            self.assertEqual(form.count, 1)
+
+    def test_optional_discussion_migration_preserves_drafts_receipts_and_unrelated_tasks(self):
+        from src.video.chapter_store import ChapterStore, digest, encode
+        store = ChapterStore(self.eng._db, self.scope)
+        con = self.eng._db.conn
+        def old(target, **changes):
+            row = dict(key=digest("discussion", target), section_id="s", item_id="entry-" + target,
+                       type="discussion", state="unknown", target=target, bbs_optional=True,
+                       reason="无法核实当前状态，请稍后复查。")
+            row.update(changes)
+            return row
+
+        eligible = old("eligible")
+        protected = [old("draft"), old("sent"), old("same-task"), old("same-topic"),
+                     old("revision", revision="draft"), old("text", text="保留草稿"),
+                     old("required", bbs_optional=False), old("wrong", key="different"),
+                     old(""), old("off", state="off"), old("attempt", reason="发送结果不明"),
+                     old("restored", bbs_retry_restored=True), old("other", type="quiz")]
+        with con:
+            for row in [eligible, *protected]:
+                con.execute("INSERT INTO chapter_tasks VALUES (?,?,?)", (self.scope, row["key"], encode(row)))
+            con.execute("INSERT INTO chapter_drafts VALUES (?,?,?,?)",
+                        (self.scope, protected[0]["key"], "old", encode(dict(text="历史草稿"))))
+            for target, key in [("sent", protected[1]["key"]), ("changed", protected[2]["key"]),
+                                ("same-topic", "old-key")]:
+                con.execute("INSERT INTO chapter_sends(scope,kind,target,task,revision,result) "
+                            "VALUES (?,'discussion',?,?,'old','unknown')", (self.scope, target, key))
+        self.assertEqual(store.migrate_unsent_discussions(), 1)
+        self.assertEqual(store.detail(eligible["key"])["state"], "pending")
+        self.assertEqual(store.migrate_unsent_discussions(), 0)
+        for row in protected:
+            self.assertEqual(store.detail(row["key"]), row)
+        self.assertEqual(store.draft(protected[0]["key"], "old")["text"], "历史草稿")
+        for target in ("sent", "changed", "same-topic"):
+            self.assertEqual(store.receipt("discussion", target), "unknown")
+
+    def test_discussion_manual_and_unknown_through_engine(self):
+        from test_chapter_actions import Form, TOPIC, CHAPTER
+        self.plugin.sync()
+        course = self.lists[-1][0]
+        course["ai"].update(discussion=True)
+        self.eng.video_save_options(course, course["ai"])
+        form = Form(dict(id=TOPIC.resource, topic="讨论题", status="open"))
+        form.result = "unknown"
+        with patch("src.video.plugin.ChaoxingBrowser") as browser, patch(
+                "src.video.discussion.Discussion", return_value=form), patch(
+                "src.video.plugin.ChapterAI") as ai, patch.object(
+                self.eng, "_launch", side_effect=lambda job, **kw: self.eng._perform_video(job) or True):
+            web = browser.return_value
+            web.page.is_closed.return_value = False
+            web.chapters.return_value = [CHAPTER]
+            web.items.return_value = [TOPIC]
+            ai.return_value.discussion.return_value = "简洁回复。"
+            self.eng.video_start(course)
+            key = self.status[-1]["tasks"][0]["key"]
+            detail = self.eng.video_task_detail(course, key)
+            self.assertEqual(detail["state"], "confirm")
+            self.assertFalse(self.eng.video_task_action(course, key, "retry"))
+            self.assertFalse(self.eng.video_task_action(course, key, "confirm", {"text":"修改。"}, "旧版本"))
+            self.assertTrue(self.eng.video_task_action(course, key, "confirm", {"text":"修改。"}, detail["revision"]))
+            self.assertEqual(form.text, "修改。")
+            self.assertEqual(self.status[-1]["status"], "待核实 · 未确认发表")
+            self.assertFalse(self.eng.video_task_action(course, key, "retry"))
+            self.assertTrue(self.eng.video_task_action(course, key, "verify"))
+            self.assertEqual(form.count, 1)
+            ai.return_value.discussion.assert_called_once()
+
+    def test_auto_retry_of_confirmed_draft_check_revision_again_after_queueing(self):
+        from test_chapter_actions import Form, TOPIC, CHAPTER
+        from src.video.chapter_store import ChapterStore
+        self.plugin.sync()
+        course = self.lists[-1][0]
+        course["ai"].update(discussion=True)
+        self.eng.video_save_options(course, course["ai"])
+        form = Form(dict(id=TOPIC.resource, topic="讨论题", status="open"))
+        form.result = "replied"
+        with patch("src.video.plugin.ChaoxingBrowser") as browser, patch(
+                "src.video.discussion.Discussion", return_value=form), patch(
+                "src.video.plugin.ChapterAI") as ai, patch.object(self.eng, "_launch", return_value=True) as launch:
+            web = browser.return_value
+            web.page.is_closed.return_value = False
+            web.chapters.return_value = [CHAPTER]
+            web.items.return_value = [TOPIC]
+            ai.return_value.discussion.return_value = "简洁回复。"
+            self.eng.video_start(course)
+            self.eng._perform_video(launch.call_args.args[0])
+            key = self.status[-1]["tasks"][0]["key"]
+            detail = self.eng.video_task_detail(course, key)
+            course["ai"].update(auto_submit=True)
+            self.assertFalse(self.eng.video_task_action(course, key, "retry"))
+            self.eng.video_save_options(course, course["ai"])
+            self.assertTrue(self.eng.video_task_action(course, key, "retry"))
+            store = ChapterStore(self.eng._db, self.scope)
+            store.save(dict(detail, revision="changed"))
+            self.eng._perform_video(launch.call_args.args[0])
+            self.assertEqual(form.count, 0)
+            self.assertEqual(store.detail(key)["revision"], "changed")
+            store.save(detail)
+            self.assertTrue(self.eng.video_task_action(course, key, "retry"))
+            self.eng._perform_video(launch.call_args.args[0])
+            self.assertEqual(form.count, 1)
+            self.assertEqual(self.status[-1]["status"], "回复已发表")
+            ai.return_value.discussion.assert_called_once()
+
     def test_mixed_identity_is_rejected(self):
         self.ctx.cookies.return_value.append(dict(name="UID", value="98"))
         self.assertFalse(account_id(self.ctx))

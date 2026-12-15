@@ -11,7 +11,20 @@ from playwright.sync_api import BrowserContext, Error, Frame
 
 from src.core.auth import is_login_page
 from src.video import dom
-from src.video.models import Blocked, Chapter, Item, NeedsUser, VideoQuiz
+from src.video.bbs import bbs_resource, chapter_card
+from src.video.models import Blocked, Chapter, Item, NeedsUser, VideoQuiz, task_resource
+from src.video.video_quiz import answer_popup
+
+
+_TASK_NAMES = {
+    "video": "视频", "ordinary": "普通视频", "quiz": "章节测验", "discussion": "章节讨论",
+    "document": "文档", "reading": "阅读", "audio": "音频", "homework": "作业",
+    "exam": "考试", "other": "其他任务", "unknown": "待核实任务",
+}
+
+
+def _item_key(tab, identity):
+    return f"{tab}:" + hashlib.sha256(identity.encode()).hexdigest()[:24]
 
 
 @dataclass
@@ -19,6 +32,17 @@ class _Card:
     item: Item
     frame: Frame
     index: int
+    route: str
+    quiz_frame: Frame | None = None
+    bbs_frame: Frame | None = None
+
+
+def _frames(frame):
+    """只从已定位的附件向下展开，避免误操作相邻卡片和第三方页面。"""
+    if frame and not frame.is_detached() and (_allowed(frame.url) or frame.url == "about:srcdoc"):
+        yield frame
+        for child in frame.child_frames:
+            yield from _frames(child)
 
 
 def _allowed(url):
@@ -29,6 +53,118 @@ def _allowed(url):
 
 def _id(url, *names):
     return next((v for k, v in parse_qsl(urlsplit(url).query) if k.lower() in names), "")
+
+
+def _visible_frames(frame):
+    visible = set()
+    for child in _frames(frame):
+        if (child == frame or child.parent_frame in visible) and child.frame_element().is_visible():
+            visible.add(child)
+            yield child
+
+
+def _inspect_bbs(frame, row, course, section):
+    """沿当前附件核实唯一讨论卡，锁定教学班、小节、附件及实际详情地址。"""
+    if not row["bbsMid"] or not row["workTitle"] or row["fixed"] in ("exam", "homework"):
+        return
+    target = frame.query_selector(row["route"])
+    root = target.content_frame() if target else None
+    if not root or not urlsplit(root.url).path.endswith("/ananas/modules/insertbbs/index.html"):
+        return
+    matches = []
+    for child in _visible_frames(root):
+        params = chapter_card(child.url, course, section, row["bbsMid"])
+        if not params:
+            continue
+        card = child.evaluate("""() => {
+            const cards = [...document.querySelectorAll('#topicMainDiv.PublicCardBox')].filter(
+                el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+            if (cards.length !== 1) return null;
+            const titles = cards[0].querySelectorAll('.cardRightTit');
+            if (titles.length !== 1 || !titles[0].getClientRects().length) return null;
+            return {title:titles[0].innerText.trim(), url:cards[0].getAttribute('data') || ''};
+        }""")
+        if card and card["title"] == row["workTitle"]:
+            matches.append((child, bbs_resource(card["url"], course), params.get("isjob")))
+    if len(matches) != 1 or not matches[0][1]:
+        return
+    child, resource, job = matches[0]
+    row.update(kind="discussion", fixed="", name=row["workTitle"], bbsFrame=child,
+               bbsResource=resource, bbsOptional=job in ("false", "0"))
+
+
+def _inspect_attachment(frame, row, quiz_tab=False):
+    """学习通的章节测验也可能使用 doHomeWorkNew。沿当前附件核对入口和题目。"""
+    target = frame.query_selector(row["route"])
+    if not target:
+        return False
+    data = {f: f.evaluate(dom.READ_ATTACHMENT) for f in _visible_frames(target.content_frame())}
+    blocked = {row["hints"]["veto"], *(h["veto"] for h in data.values())}
+    blocked.discard("")
+    if blocked:
+        row["kind"], row["fixed"] = "other", "exam" if "exam" in blocked else "homework"
+        return row["marked"]
+
+    # 某个兄弟 iframe 中的「章节测验」标题不能证明当前作答区域也属于测验。
+    questions = [f for f, h in data.items() if h["questions"]]
+    # 交卷后题目区可能消失。只接受当前测验自己的明确回执和双重核实的卷号。
+    forms = questions or [f for f, h in data.items() if h["receipt"] and h["quiz"] and h["verifiedId"]]
+    form = forms[0] if len(forms) == 1 else None
+    reviews = [f for f, h in data.items() if h["review"]]
+    if reviews:
+        if (reviews != [form] or not data[form]["quiz"] or not data[form]["verifiedId"]
+                or not data[form]["reviewAttempt"]):
+            row.update(kind="other", fixed="", loadingWork=True)
+            return row["marked"]
+        row["review"] = True
+    hints = [row["hints"]]
+    if form:
+        child = form
+        while child in data:
+            hints.append(data[child])
+            child = child.parent_frame
+    else:
+        hints.extend(data.values())
+    anchored = any(h.get("workModule") for h in hints)
+    module = row["workModule"] or anchored
+    shared = any(h.get("shared") for h in hints)
+    weak = any(h["weak"] for h in hints)
+    explicit = any(h["quiz"] for h in hints)
+    exercise = any(h["exercise"] for h in hints)
+    quiz = explicit or (module and len(questions) == 1 and (quiz_tab or exercise))
+    found = {h["media"] for h in data.values()}
+    ids = set(row["workIds"])
+    for h in hints:
+        ids.update(h.get("workIds", ()))
+    # 工作模块外层 data.workid 可能是 32 位课件标识，内层页面使用另一套数字卷号。
+    # 仅接受作答页地址和隐藏字段一致的数字编号，其他冲突不替用户选择。
+    if (form and anchored and data[form]["shared"] and data[form]["quiz"]
+            and data[form]["verifiedId"] in ids):
+        ids.discard(row["workToken"])
+    if quiz and len(forms) <= 1 and len(ids) <= 1 and (not shared or anchored):
+        row["kind"], row["fixed"] = "quiz", ""
+        row["name"] = row["workTitle"] or row["name"]
+        # 课件 objectid 不能用作测验 ID。只接收当前作答区域及其父框架中一致的编号。
+        row["resource"] = next(iter(ids), "")
+        if module and form:
+            row["quizFrame"] = form
+    elif quiz and anchored:
+        row["kind"], row["fixed"] = "other", ""
+    elif shared or weak:
+        row["kind"], row["fixed"] = "other", "homework"
+    elif "discussion" in found:
+        row["kind"], row["resource"] = "discussion", ""
+    elif row["kind"] == "unknown" and "video" in found:
+        row["kind"] = "video" if row["marked"] else "ordinary"
+    elif "audio" in found:
+        row["kind"], row["fixed"] = "other", "audio"
+    elif row["kind"] == "quiz":
+        row["kind"] = "other"
+    if module and not forms and not explicit:
+        row["loadingWork"] = True
+    if row["kind"] in ("other", "unknown") and not row["marked"]:
+        return False
+    return True
 
 
 class ChaoxingBrowser:
@@ -48,6 +184,9 @@ class ChaoxingBrowser:
         self._zero_counts = set()
         self._media = None
         self._target = None
+        self.quiz_handler = self.before_quiz_submit = None
+        self.popup_history = set()
+        self._answering_quiz = False
 
     def _guard(self):
         if self.page.is_closed():
@@ -154,7 +293,9 @@ class ChaoxingBrowser:
                     return None
                 return target
         for frame in self.page.frames:
-            if frame.query_selector('.ans-attach-ct, .ans-job-icon, [data-jobid], .ans-cc, .ans-job-video'):
+            if frame.query_selector('.ans-attach-ct, .ans-job-icon, [data-jobid], .ans-cc, .ans-job-video, '
+                                    '.ans-discussion, .ans-discuss, .ans-topic, .ans-quiz, .ans-work, '
+                                    '[data-work-id], [data-quiz-id], iframe[module], .video-js, video'):
                 return frame
 
     def _settle(self, chapter: Chapter, previous=None, pages=None):
@@ -171,7 +312,7 @@ class ChaoxingBrowser:
                 return
             if previous and (pages is None or self.page in pages):
                 try:
-                    if previous.evaluate("node => node.isConnected"):
+                    if previous.owner_frame() == content and previous.is_visible():
                         return
                 except Error:
                     pass
@@ -185,8 +326,10 @@ class ChaoxingBrowser:
     def _old_content(self):
         frame = self._content()
         if frame:
-            return (frame.query_selector('.ans-attach-ct, .ans-job-icon, [data-jobid], .ans-job-video')
-                    or frame.query_selector('.ans-cc'))
+            return (frame.query_selector(':is(.ans-attach-ct, .ans-job-icon, [data-jobid], .ans-job-video, '
+                                         '.ans-discussion, .ans-discuss, .ans-topic, .ans-quiz, .ans-work, '
+                                         '[data-work-id], [data-quiz-id], iframe[module], video):visible')
+                    or frame.query_selector('.ans-cc:visible'))
 
     def _enter(self, chapter: Chapter, *, refresh=False):
         if chapter.locked:
@@ -254,27 +397,50 @@ class ChaoxingBrowser:
             self.pause()
             self._media = None
             old = self._old_content()
-            frame.locator("#" + key).click(timeout=3000)
+            frame.locator(f'[id="{key}"]').click(timeout=3000)
             self._settle(chapter, old)
         self.tab = key
         return changed
 
     def _cards(self, *, settle=True) -> list[_Card]:
         previous, changed = None, 0.0
+        quiz_tab = self.tab and any(t["id"] == self.tab and t["quiz"] for t in self._tabs()[1])
+        scrolled = set()
 
         def sample():
             nonlocal previous, changed
             frame = self._content()
             if not frame:
                 return
-            rows = frame.evaluate(dom.READ_TASKS)
+            rows = []
+            for row in frame.evaluate(dom.READ_TASKS):
+                if row["bbs"]:
+                    _inspect_bbs(frame, row, self.course, self.current)
+                    if not row.get("bbsFrame"):
+                        row["loadingWork"] = True
+                        if settle and row["route"] not in scrolled:
+                            scrolled.add(row["route"])
+                            frame.locator(row["route"]).scroll_into_view_if_needed(timeout=1000)
+                if row["inspect"]:
+                    include = _inspect_attachment(frame, row, quiz_tab)
+                    if settle and row.get("loadingWork") and row["route"] not in scrolled:
+                        # 同节多份测验时，末尾的题目可能要进入可视区才开始加载。
+                        scrolled.add(row["route"])
+                        frame.locator(row["route"]).scroll_into_view_if_needed(timeout=1000)
+                    if not include:
+                        continue
+                rows.append(row)
             if not rows and not frame.evaluate(dom.EMPTY_CONTENT, self.current in self._zero_counts):
                 previous = None
                 return
             if rows != previous:
                 previous, changed = rows, time.monotonic()
             # 无任务的结论比有明确标记的结论多等一段时间，避免把延迟加载判空。
-            stable = 0.45 if rows else (0.8 if self.current in self._zero_counts else 1.5)
+            stable = 0.45 if rows else (1.2 if self.current in self._zero_counts else 1.5)
+            if any(r["kind"] in ("ordinary", "unknown") or r["inspect"] for r in rows):
+                stable = 0.95
+            if any(r.get("loadingWork") for r in rows):
+                stable = max(stable, min(3.0, self.timeout / 1000 * 0.75))
             if settle and time.monotonic() - changed < stable:
                 return
             return frame, rows
@@ -286,23 +452,47 @@ class ChaoxingBrowser:
         cards = []
         for ordinal, row in enumerate(rows, 1):
             kind = row["kind"]
-            if row["multiple"] or (kind == "video" and (not row["key"] or row["index"] < 0)):
+            if row["multiple"] or (kind in ("video", "ordinary") and (not row["key"] or row["index"] < 0)):
                 kind = "unknown"
             identity = row["key"] or f"unknown:{ordinal}"
-            digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
-            key = f"{self.tab}:{digest}"
-            tag = {"video": "视频", "other": "其他任务", "unknown": "待核实任务"}[kind]
-            name = row["name"] or f"{tag} {ordinal}"
-            cards.append(_Card(Item(key, name[:160], kind, row["passed"]), frame, row["index"]))
+            if kind in ("ordinary", "quiz", "discussion") and sum(e["key"] == identity for e in rows) > 1:
+                identity += ":" + row["route"]
+            key = _item_key(self.tab, identity)
+            subtype = (row["fixed"] or "other") if kind == "other" else kind
+            name = row["name"] or f"{_TASK_NAMES[subtype]} {ordinal}"
+            resource = task_resource(kind, row["resource"]) if kind in ("ordinary", "quiz", "discussion") else ""
+            bbs = bool(row.get("bbsFrame") and kind == "discussion")
+            aliases = ()
+            if bbs:
+                resource = row["bbsResource"]
+                if row["bbsLegacy"] and row.get("bbsOptional"):
+                    # 这两个编号仅供识别一对旧提示，不能作为点击或发表的目标。
+                    aliases = (_item_key(self.tab, f"unknown:{ordinal}"),
+                               _item_key(self.tab, "unknown:" + row["route"]))
+            # 1.2.3 仅有附件 objectid 时曾直接使用它生成键。只允许唯一编号
+            # 对应旧记录，不用 iframe 序号、DOM 路径或同名标题猜测。
+            legacy = row["legacy"]
+            alias = ""
+            if (not row["bbs"] and legacy and legacy != identity and not row["multiple"]
+                    and sum(legacy in (r["key"], r["legacy"]) for r in rows) == 1):
+                alias = _item_key(self.tab, legacy)
+            item = Item(key, name[:160], kind, row["passed"], resource, subtype, alias,
+                        review=bool(row.get("review") and kind == "quiz"), bbs=bbs,
+                        bbs_optional=bool(row.get("bbsOptional")), bbs_aliases=aliases)
+            cards.append(_Card(item, frame, row["index"], row["route"], row.get("quizFrame"), row.get("bbsFrame")))
         return cards
 
-    def items(self, chapter: Chapter) -> list[Item]:
+    def items(self, chapter: Chapter, *, tabs_for: set[str] | None = None) -> list[Item]:
+        """有旧任务页签编号时只读取指定页签，不按顺序推测缺失的入口。"""
         self.checkpoint()
         try:
             self._enter(chapter)
             _, tabs = self._tabs()
             found = {}
-            for tab in [t["id"] for t in tabs] or [""]:
+            targets = [t["id"] for t in tabs] or [""]
+            if tabs_for is not None:
+                targets = [tab for tab in targets if tab and tab in tabs_for]
+            for tab in targets:
                 self.checkpoint()
                 self._select_tab(chapter, tab)
                 for card in self._cards():
@@ -337,10 +527,78 @@ class ChaoxingBrowser:
             self._guard()
             return None
 
-    def _player(self, card):
+    def guard_task(self, chapter: Chapter, item: Item):
+        """核对已经打开的章节入口，不重新点击会触发写入的页面。"""
+        self.checkpoint()
+        self._guard()
+        route = self._routes.get((chapter.key, item.key))
+        content = self._content()
+        kid = _id(content.url, "chapterid", "knowledgeid") if content and content != self.page.main_frame else ""
+        active = self._active() or kid or _id(self.page.url, "chapterid", "knowledgeid")
+        if (route is None or self.current != chapter.key or self.tab != route
+                or active not in ("", chapter.key)):
+            raise NeedsUser("所在章节或任务已变化，请重新核对。")
+        if route:
+            _, tabs = self._tabs()
+            if any(t["selected"] and t["id"] != route for t in tabs):
+                raise NeedsUser("当前页签已变化，已停止处理原任务。")
+        if content and content != self.page.main_frame:
+            if content.url != "about:srcdoc" and not _allowed(content.url):
+                raise NeedsUser("章节内容已离开学习通，已停止操作。")
+            if kid and kid != chapter.key:
+                raise NeedsUser("章节内容已切换，已停止处理原任务。")
+
+    def is_chapter_quiz(self, chapter: Chapter, item: Item, frame: Frame) -> bool:
+        """复核共享作答页面的归属。只读当前页，不切换页签或重新打开任务。"""
+        if (item.kind != "quiz" or self.current != chapter.key or frame.is_detached()
+                or self._routes.get((chapter.key, item.key)) != self.tab):
+            return False
+        cards = [card for card in self._cards(settle=False) if card.item.key == item.key]
+        return len(cards) == 1 and cards[0].quiz_frame == frame and cards[0].item.resource == item.resource
+
+    def task_root(self, chapter: Chapter, item: Item):
+        """重新定位内联入口或独立的测验/话题 Frame，绝不退回整页查找。"""
+        if item.kind not in ("quiz", "discussion"):
+            raise NeedsUser("当前项目不是章节测验或讨论。")
+        card = self._find(chapter, item)
+        if not card or card.item.kind != item.kind or card.item.resource != item.resource:
+            raise NeedsUser("任务入口已变化，请重新核对。")
+        self.guard_task(chapter, item)
+        if item.bbs:
+            if (not card.bbs_frame or card.bbs_frame.is_detached() or card.item.title != item.title
+                    or card.item.bbs_optional != item.bbs_optional):
+                raise NeedsUser("内嵌讨论入口已变化，请重新核对。")
+            return card.bbs_frame
+        locator = card.frame.locator(card.route)
+        if not locator.evaluate("el => el.tagName === 'IFRAME'", timeout=1500):
+            return locator
+        locator.scroll_into_view_if_needed(timeout=1500)
+
+        def content():
+            target = locator.element_handle(timeout=1000)
+            frames = list(_visible_frames(target.content_frame())) if target else []
+            if not frames:
+                return
+            selector = (dom.QUESTIONS
+                        if item.kind == "quiz" else ".ans-topic, .ans-discuss, .ans-discussion, [data-topic-id]")
+            preferred = [f for f in frames if f.query_selector(f":is({selector}):visible")]
+            if len(preferred) > 1:
+                raise NeedsUser("附件中存在多个作答区域，请本人核对。")
+            if not preferred and item.kind == "quiz" and card.quiz_frame in frames:
+                preferred = [card.quiz_frame]
+            if not preferred and len(frames) != 1:
+                return
+            chosen = preferred[0] if preferred else frames[0]
+            if chosen.evaluate("!!document.body && document.readyState !== 'loading' && "
+                               "(!!document.body.innerText.trim() || !!document.querySelector('textarea, input'))"):
+                return chosen
+        return self._wait(content, "未能读取章节测验或讨论内容。")
+
+    def _player(self, item):
         # 其他卡片延迟插入可能改变 iframe 的序号。每次加载前都重新核对任务。
-        matches = [c for c in self._cards(settle=False) if c.item.key == card.item.key]
-        if len(matches) != 1 or matches[0].item.kind != "video":
+        matches = [c for c in self._cards(settle=False) if c.item.key == item.key]
+        if (len(matches) != 1 or matches[0].item.kind != item.kind
+                or matches[0].item.resource != item.resource):
             return
         card = matches[0]
         node = card.frame.locator("iframe, video").nth(card.index).element_handle(timeout=1500)
@@ -351,7 +609,7 @@ class ChaoxingBrowser:
         node.scroll_into_view_if_needed(timeout=1500)
         child = node.content_frame()
         if child:
-            videos = [media for f in (child, *child.child_frames) for media in f.query_selector_all("video")]
+            videos = [media for f in _frames(child) for media in f.query_selector_all("video")]
             if len(videos) == 1:
                 return videos[0]
 
@@ -359,11 +617,12 @@ class ChaoxingBrowser:
         self.checkpoint()
         try:
             card = self._find(chapter, item)
-            if not card or card.item.kind != "video":
+            if (not card or card.item.kind not in ("video", "ordinary")
+                    or item.kind != card.item.kind or item.resource != card.item.resource):
                 raise NeedsUser("视频位置已变更，无法确认当前任务。")
             self.pause()
             self._target = chapter, item
-            self._media = self._wait(lambda: self._player(card), "播放器未加载，暂时无法播放。")
+            self._media = self._wait(lambda: self._player(item), "播放器未加载，暂时无法播放。")
             self._click_play()
         except Error as exc:
             self._guard()
@@ -401,7 +660,25 @@ class ChaoxingBrowser:
             self._guard()
             raise NeedsUser("播放器已关闭，请重新进入本节。") from exc
         if state["quiz"]:
-            raise VideoQuiz("视频出现弹题，请本人处理。")
+            if self.quiz_handler is None:
+                raise VideoQuiz("视频出现弹题，请本人处理。")
+            chapter, item = self._target
+
+            def verify():
+                if self.before_quiz_submit is not None:
+                    self.before_quiz_submit()
+                self.guard_task(chapter, item)
+                current = self._player(item)
+                if not current or not self._media.evaluate("(video, other) => video === other", current):
+                    raise VideoQuiz("弹题所属视频已变化，未提交。")
+
+            self._answering_quiz = True
+            try:
+                self.guard_task(chapter, item)
+                state = answer_popup(self._media, self.quiz_handler, verify, self.checkpoint,
+                                     self.popup_history, (chapter.key, item.key))
+            finally:
+                self._answering_quiz = False
         if state["error"]:
             raise NeedsUser("浏览器无法播放此视频，请检查网络或视频格式。")
         return state
@@ -419,7 +696,7 @@ class ChaoxingBrowser:
                 pass
 
     def resume(self):
-        if not self._target:
+        if not self._target or self._answering_quiz:
             return
         try:
             if self._media and self._media.evaluate("v => v.isConnected"):

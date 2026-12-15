@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from dataclasses import dataclass
 from time import monotonic, sleep
 
-from src.video.models import Blocked, Chapter, Item, NeedsUser, VideoQuiz
+from src.video.batch import (READ_ONLY, STALE, can_rescan, find_item, is_legacy_unknown,
+                             pending_without_duplicates, prepare_task)
+from src.video.chapter_store import digest
+from src.video.models import Blocked, NeedsUser, QuizUncertain, VideoQuiz
 
 
 @dataclass(frozen=True)
@@ -29,7 +33,7 @@ class VideoRun:
     """在同一工作线程内按小节扫描并播放，避免为统计总数预先打开整门课程。"""
 
     def __init__(self, browser, scope, store, emit, checkpoint, interrupt,
-                 timing=Timing(), clock=monotonic, wait=sleep):
+                 timing=Timing(), clock=monotonic, wait=sleep, *, tasks=None, popup_enabled=False):
         self.web = browser
         self.store, self.emit, self.scope = store, emit, scope
         self.checkpoint, self.interrupt = checkpoint, interrupt
@@ -38,6 +42,10 @@ class VideoRun:
         self.records = saved.get("records", {})
         self.cursor = saved.get("cursor", [])
         self.index = {}
+        self.tasks, self.popup_enabled = tasks, popup_enabled
+        self.ordinary_completed = set(saved.get("ordinary_completed", []))
+        self.ordinary_seen = set(saved.get("ordinary_seen", []))
+        self.ordinary_attempts = set()
         self.issues = {(row["section_id"], row["item_id"]): row
                        for row in saved.get("pending", [])
                        if isinstance(row, dict) and "section_id" in row and "item_id" in row}
@@ -64,10 +72,19 @@ class VideoRun:
             done, total = sum(v is True for v in self.index.values()), len(self.index)
             complete = self.complete and not self.incomplete
             pending = [dict(row, counted=key in self.index) for key, row in self.issues.items()]
+        tasks = self.tasks.rows if self.tasks else []
+        if tasks and pending:
+            pending = pending_without_duplicates(pending, tasks)
         self.snapshot.update(changes, status=status or self.snapshot["status"], message=message,
-                             done=done, total=total, pending=pending, complete_scan=complete)
+                             done=done, total=total, pending=pending, complete_scan=complete,
+                             ordinary_total=len(self.ordinary_seen),
+                             ordinary_done=len(self.ordinary_completed & self.ordinary_seen),
+                             tasks=tasks)
         if save:
-            state = dict(self.snapshot, records=self.records, cursor=self.cursor)
+            state = dict(self.snapshot, records=self.records, cursor=self.cursor,
+                         ordinary_completed=sorted(self.ordinary_completed),
+                         ordinary_seen=sorted(self.ordinary_seen))
+            state.pop("tasks")
             if self._selective:
                 # 重播中途退出或故障时也不能把常规连播断点改到另一个小节。
                 state.update(self._previous)
@@ -94,13 +111,13 @@ class VideoRun:
             self.wait(max(0, min(0.25, end - self.clock())))
         self.checkpoint()
 
-    def _call(self, action, *args, **kwargs):
+    def _call(self, operation, *args, **kwargs):
         while True:
             self.checkpoint()
             try:
-                return action(*args, **kwargs)
+                return operation(*args, **kwargs)
             except VideoQuiz:
-                if not self._selective:
+                if not self._selective or self.popup_enabled:
                     raise
                 self.interrupt("重播遇到弹题，请在播放窗口作答后点击「继续播放」。")
             except Blocked as err:
@@ -112,6 +129,13 @@ class VideoRun:
         self.issues[key] = dict(section_id=key[0], item_id=key[1],
                                 chapter=chapter.title, title=item.title if item else "",
                                 reason=reason, kind=kind, counted=counted)
+        if item:
+            self.issues[key]["task_type"] = item.task_type or item.kind
+            if item.kind == "ordinary":
+                self.issues[key]["ordinary"] = True
+            if kind == "other":
+                self.issues[key]["reason"] = ("请在学习通中处理。" if item.task_type in READ_ONLY
+                                              else "暂未确认类型，可重新识别。")
         if kind == "unknown":
             self.incomplete = True
 
@@ -164,6 +188,46 @@ class VideoRun:
                 break
         return passed
 
+    @staticmethod
+    def _resource(chapter, item):
+        return item.resource or f"local:{chapter.key}:{item.key}"
+
+    def _ordinary(self, chapter, item):
+        resource = self._resource(chapter, item)
+        self.ordinary_seen.add(resource)
+        if resource in self.ordinary_attempts or resource in self.ordinary_completed:
+            return
+        self.ordinary_attempts.add(resource)
+        record = self.records.setdefault(chapter.key, {}).setdefault(item.key, {})
+        if record.get("resource") != resource:
+            record.clear()
+            record.update(resource=resource)
+        if record.get("deferred") and not self._selective and not self._recover_popup(record):
+            self._issue(chapter, item, record["deferred"], record["kind"])
+            return
+        if not self._selective:
+            self.cursor = [chapter.key, item.key]
+        self.publish("普通视频", chapter=chapter.title, title=item.title, position=0, duration=0)
+        try:
+            self._watch(chapter, item, record)
+            self.ordinary_completed.add(resource)
+            record.clear()
+        except NeedsUser as exc:
+            self.web.pause()
+            self._defer(chapter, item, record, exc)
+
+    def _recover_popup(self, record):
+        return (self.popup_enabled and not record.get("popup_attempted")
+                and record.get("kind", "manual") == "manual"
+                and "弹题" in record.get("deferred", ""))
+
+    def _defer(self, chapter, item, record, exc):
+        kind = "unknown" if isinstance(exc, QuizUncertain) else "manual"
+        record.update(deferred=str(exc), kind=kind)
+        if self.popup_enabled:
+            record["popup_attempted"] = True
+        self._issue(chapter, item, str(exc), kind)
+
     def _video(self, chapter, item):
         key = (chapter.key, item.key)
         record = self.records.setdefault(chapter.key, {}).setdefault(item.key, {})
@@ -171,7 +235,8 @@ class VideoRun:
             record.clear()
             self.index[key] = True
             return
-        if not self._selective and record.get("deferred"):
+        recovering = self._recover_popup(record)
+        if not self._selective and record.get("deferred") and not recovering:
             self._issue(chapter, item, record["deferred"], record.get("kind", "manual"))
             return
         if not self._selective:
@@ -184,6 +249,13 @@ class VideoRun:
                 self.index[key] = True
                 record.clear()
                 return
+            if recovering and not self._selective:
+                if passed is not False:
+                    self._issue(chapter, item, "原弹题视频的完成状态无法确认。", "unknown")
+                    return
+                record["popup_attempted"] = True
+                record.pop("deferred", None)
+                self.publish("恢复弹题视频")
             while True:
                 if self._selective or not record.get("ended"):
                     self._watch(chapter, item, record)
@@ -207,8 +279,50 @@ class VideoRun:
                 self.publish("准备补播", "复查后仍未达标，本视频只自动补播一次。")
         except NeedsUser as err:
             self.web.pause()
-            record.update(deferred=str(err), kind="manual")
-            self._issue(chapter, item, str(err), "manual")
+            self._defer(chapter, item, record, err)
+
+    def _old_bbs_keys(self, chapter, items):
+        """可能的旧讨论提示，不能把有歧义的旧键用于操作当前同编号视频。"""
+        keys = set()
+        for item in items:
+            if not item.bbs or item.kind != "discussion":
+                continue
+            for alias in item.bbs_aliases:
+                row = self.issues.get((chapter.key, alias))
+                if row and is_legacy_unknown(row):
+                    keys.add(alias)
+        return keys
+
+    def _recover_bbs(self, chapter, items, old_keys, selected=None):
+        """只把同一插入式讨论的两条旧提示合成一个入口。旧键不能用于作答、发帖或播放。"""
+        discussions = [i for i in items if i.kind == "discussion"]
+        if not self.tasks or len(discussions) != 1 or len(old_keys) != 2:
+            return None
+        topic = discussions[0]
+        aliases = set(topic.bbs_aliases)
+        if (not topic.bbs_optional or not topic.key or not topic.resource or len(topic.bbs_aliases) != 2
+                or aliases != old_keys or not all(aliases) or topic.key in aliases):
+            return None
+        old = {(chapter.key, alias) for alias in aliases}
+        if selected is not None and old.isdisjoint(selected):
+            return None
+        current = chapter.key, topic.key
+        reserved = aliases | {topic.key}
+        if (current in self.issues or tuple(self.cursor) in (old | {current})
+                or not reserved.isdisjoint(self.records.get(chapter.key, {}))
+                or any(not reserved.isdisjoint((i.key, i.legacy_key, *i.bbs_aliases))
+                       for i in items if i is not topic)):
+            return None
+        identity = digest("discussion", topic.resource)
+        for row in self.tasks.rows:
+            location = row.get("section_id"), row.get("item_id")
+            if location in old or (row.get("key") == identity) != (location == current):
+                return None
+        # 先保存真实讨论入口，再撤掉旧提示。任一写入中断后仍能从原清单恢复。
+        self._call(self.tasks.process, chapter, topic, action="discover", recovered=True)
+        for key in old:
+            del self.issues[key]
+        return topic
 
     def _section(self, chapter, resume_item):
         self.publish("扫描章节", chapter=chapter.title, title="", position=0, duration=0)
@@ -221,12 +335,25 @@ class VideoRun:
             self._issue(chapter, None, str(err), "unknown")
             return
         self.scanned.add(chapter.key)
+        old_bbs = self._old_bbs_keys(chapter, items)
+        self._recover_bbs(chapter, items, old_bbs)
         current_ids = {item.key for item in items}
-        self.issues = {k: v for k, v in self.issues.items()
-                       if k[0] != chapter.key or k[1] in current_ids}
+        for key, row in list(self.issues.items()):
+            if key[0] == chapter.key and key[1] not in current_ids:
+                if key[1] and row.get("kind") != "other":
+                    self._unresolved(key, "原任务未找到。" + row.get("original_reason", row.get("reason", "")))
+                    self.issues[key].setdefault("original_reason", row.get("reason", ""))
+                else:
+                    self.issues.pop(key)
         queue = []
+        forms = []
         seen = set()
         for item in items:
+            if item.key in old_bbs:
+                self._unresolved((chapter.key, item.key), "旧讨论提示与其他任务编号冲突，未执行。")
+                continue
+            if not old_bbs.isdisjoint(item.bbs_aliases):
+                continue
             if not item.key or item.key in seen:
                 self._issue(chapter, None, "任务标识重复或不完整，需核对本节。", "unknown")
                 continue
@@ -234,17 +361,30 @@ class VideoRun:
             if item.kind == "video":
                 self.index[chapter.key, item.key] = item.passed
                 queue.append(item)
+            elif item.kind == "ordinary":
+                self.ordinary_seen.add(self._resource(chapter, item))
+                queue.append(item)
+            elif item.kind in ("quiz", "discussion") and self.tasks:
+                self.issues.pop((chapter.key, item.key), None)
+                forms.append(item)
             elif item.kind == "other":
                 self.issues.pop((chapter.key, item.key), None)
                 if item.passed is not True:
-                    self._issue(chapter, item, "非视频任务，已跳过", "other")
+                    self._issue(chapter, item, "", "other")
             else:
                 self._issue(chapter, item, "无法确认任务类型或状态", "unknown")
         start = next((i for i, v in enumerate(queue) if v.key == resume_item), 0)
         for item in queue[start:] + queue[:start]:
             self.checkpoint()
             self.issues.pop((chapter.key, item.key), None)
-            self._video(chapter, item)
+            if item.kind == "ordinary":
+                self._ordinary(chapter, item)
+            else:
+                self._video(chapter, item)
+            self.publish("核对本节进度")
+        for item in forms:
+            self.publish("核对章节任务", title=item.title, position=0, duration=0)
+            self._call(self.tasks.process, chapter, item)
             self.publish("核对本节进度")
 
     def _unresolved(self, key, reason):
@@ -255,11 +395,20 @@ class VideoRun:
     def _retry_item(self, chapter, item):
         key = (chapter.key, item.key)
         row = self.issues[key]
+        if item.kind == "ordinary":
+            self._ordinary(chapter, item)
+            if self._resource(chapter, item) in self.ordinary_completed:
+                self.issues.pop(key, None)
+            return
+        if item.kind in ("quiz", "discussion") and self.tasks:
+            self.tasks.process(chapter, item, action="discover")
+            self.issues.pop(key, None)
+            return
         if item.kind == "other":
             if item.passed is True:
                 self.issues.pop(key)
             else:
-                self._issue(chapter, item, "非视频任务，已跳过", "other")
+                self._issue(chapter, item, "", "other")
             return
         if item.kind != "video":
             self._unresolved(key, "仍无法确认任务类型，请到学习通核实。")
@@ -289,26 +438,37 @@ class VideoRun:
             for key in keys:
                 self._unresolved(key, str(exc))
             return
+        self._retry_items(chapter, keys, items)
+
+    def _retry_items(self, chapter, keys, items):
         by_id = {}
         for item in items:
             if not item.key or item.key in by_id:
                 for key in keys:
                     self._unresolved(key, "小节任务标识缺失或重复，无法准确定位。")
-                return
+                return set()
             by_id[item.key] = item
 
+        old_bbs = self._old_bbs_keys(chapter, items)
+        recovered = self._recover_bbs(chapter, items, old_bbs, keys)
+        merged = set()
+        if recovered:
+            merged = keys.intersection((chapter.key, alias) for alias in recovered.bbs_aliases)
+            keys = keys - merged
         section_key = (chapter.key, "")
         if section_key in keys:
             # 旧清单只知道小节时，本次仅核实，新增视频留给用户下次明确选择。
             self.issues.pop(section_key)
             self._previous["complete_scan"] = False
             for item in items:
-                if (chapter.key, item.key) in self.issues or item.passed is True:
+                if item is recovered or (chapter.key, item.key) in self.issues or item.passed is True:
                     continue
                 if item.kind == "other":
-                    self._issue(chapter, item, "非视频任务，已跳过", "other")
+                    self._issue(chapter, item, "", "other")
+                elif item.kind in ("quiz", "discussion") and self.tasks:
+                    self.tasks.process(chapter, item, action="discover")
                 else:
-                    reason = "已定位视频，可勾选重播。" if item.kind == "video" else "仍无法确认任务类型。"
+                    reason = "已定位视频，可勾选重播。" if item.kind in ("video", "ordinary") else "仍无法确认任务类型。"
                     self._issue(chapter, item, reason, "unknown")
         for key in keys:
             if key[1] and key[1] not in by_id:
@@ -316,8 +476,12 @@ class VideoRun:
         for item in items:
             if (chapter.key, item.key) in keys:
                 self.checkpoint()
+                if item.key in old_bbs:
+                    self._unresolved((chapter.key, item.key), "旧讨论提示与其他任务编号冲突，未执行。")
+                    continue
                 self._retry_item(chapter, item)
                 self.publish("核对重播结果")
+        return merged
 
     def retry(self, targets):
         """只定位当前班级待处理清单中的指定任务，按课程目录顺序执行一次。"""
@@ -353,11 +517,242 @@ class VideoRun:
             detail += "已保留原连播位置。"
         self.publish("所选任务已核对", detail)
 
+    @staticmethod
+    def _describe_item(row, item):
+        category = item.task_type or item.kind
+        reason = ("勾选后可处理。" if category in ("quiz", "discussion") else
+                  "未找到明确的章节测验标记，请在学习通中核对。" if category == "homework" else
+                  "请在学习通中处理。" if category in READ_ONLY else "暂未确认类型，可重新识别。")
+        row.update(task_type=category, reason=reason)
+        if item.title and not item.title.startswith("其他任务"):
+            row["title"] = item.title
+        return category
+
+    def _classify_legacy(self, chapter, items):
+        """同节其他旧记录也可刷新分类，只有明确勾选的编号会执行。"""
+        for (section, key), row in self.issues.items():
+            if section != chapter.key or row["kind"] != "other":
+                continue
+            try:
+                item = find_item(items, key)
+            except NeedsUser:
+                continue
+            if item.kind not in ("video", "ordinary"):
+                self._describe_item(row, item)
+
+    def _rescan_item(self, items, entry):
+        """只改旧清单的分类。关闭或开启课程 AI 都不进入任何答题、播放或发帖入口。"""
+        old = entry.section, entry.item
+        row = self.issues.get(old)
+        if not row or not can_rescan(row):
+            raise NeedsUser(STALE)
+        item = find_item(items, entry.item)
+        if item.kind in ("ordinary", "video"):
+            raise NeedsUser("原编号对应视频，未自动播放，请核对原任务。")
+        if item.passed is True:
+            self.issues.pop(old)
+            return "passed"
+        category = self._describe_item(row, item)
+        return category if category in ("quiz", "discussion", "homework") else "other"
+
+    def _batch_item(self, chapter, items, entry):
+        item = find_item(items, entry.item)
+        self.publish("核对所选任务", chapter=chapter.title, title=item.title, position=0, duration=0)
+        if entry.action == "legacy":
+            old = (entry.section, entry.item)
+            row = self.issues.get(old)
+            if not row or row["kind"] != "other":
+                raise NeedsUser(STALE)
+            if entry.kind in ("quiz", "discussion") and item.kind != entry.kind:
+                raise NeedsUser("任务类型已变化，请重新核实后再勾选。")
+            if item.kind not in ("quiz", "discussion"):
+                if item.passed is True:
+                    self.issues.pop(old)
+                    return "passed"
+                if item.kind in ("video", "ordinary"):
+                    self.issues.pop(old)
+                    self._issue(chapter, item, "已识别为视频，请勾选重播。", "manual")
+                return "other"
+            # 新识别的测验沿用正常章节策略，不改变已经留给用户的草稿或确认。
+            key = digest(item.kind, item.resource or [chapter.key, item.key])
+            self._call(self.tasks.process, chapter, item)
+            self.issues.pop(old, None)
+        else:
+            key = entry.key
+            request = dict(action=entry.action, key=key, type=entry.kind, state=entry.state,
+                           revision=entry.revision, answers=dict(entry.answers))
+            if entry.action == "verify" and item.kind != entry.kind:
+                raise NeedsUser("已找到原入口，暂未识别到对应的测验或讨论页面。请稍后核实。")
+            if (item.kind != entry.kind or item.key != entry.item or chapter.key != entry.section
+                    or prepare_task(request, self.tasks.store, self.tasks.options) != entry):
+                raise NeedsUser(STALE)
+            self._call(self.tasks.process, chapter, item, key=key, action=entry.action,
+                       revision=entry.revision, answers=dict(entry.answers))
+        return self.tasks.store.detail(key).get("state", "unknown")
+
+    def _batch_error(self, entry, reason):
+        key = entry.section, entry.item
+        if entry.action == "replay":
+            if key in self.issues:
+                self._unresolved(key, reason)
+        elif entry.action in ("legacy", "rescan"):
+            if key in self.issues:
+                self.issues[key]["reason"] = reason
+        else:
+            row = self.tasks.store.detail(entry.key)
+            if (row and row["state"] == entry.state and row.get("revision", "") == entry.revision
+                    and row["section_id"] == entry.section and row["item_id"] == entry.item):
+                self.tasks.store.save(dict(row, reason=reason))
+                self.tasks.rows = self.tasks.store.summaries()
+
+    def _batch_items(self, chapter, entries):
+        # 页签切换和多卷加载有时晚于目录高亮。仅在分派任务之前补读一次，不重试提交。
+        if any(e.action == "replay" for e in entries):
+            return self._call(self.web.items, chapter)
+        tabs = {e.item.partition(":")[0] if ":" in e.item else "" for e in entries}
+        kwargs = {"tabs_for": tabs} if "" not in tabs else {}
+        try:
+            items = self._call(self.web.items, chapter, **kwargs)
+        except NeedsUser:
+            pass
+        else:
+            keys = {key for i in items for key in (i.key, i.legacy_key) if key}
+            if all(e.item in keys for e in entries):
+                return items
+        self.publish("重新核对本节", "首次读取未找到全部入口，正在复查原任务编号。")
+        return self._call(self.web.items, chapter, **kwargs)
+
+    def batch(self, selections):
+        """按目录顺序处理所选入口，同一节只读一次，保留常规连播断点。"""
+        self._selective = True
+        wanted = {}
+        for entry in selections:
+            wanted.setdefault(entry.section, []).append(entry)
+        if not wanted:
+            raise NeedsUser("未选中任务。")
+        rescan = any(e.action == "rescan" for e in selections)
+        if rescan and not all(e.action == "rescan" for e in selections):
+            raise NeedsUser("重新识别不能与播放或答题同时进行。")
+        results = []
+        try:
+            self.publish("读取所选章节", "按目录核对任务编号，只处理勾选项。", save=False)
+            chapters = self._call(self.web.chapters)
+            counts = Counter(c.key for c in chapters)
+            for chapter in chapters:
+                entries = wanted.pop(chapter.key, None)
+                if not entries:
+                    continue
+                self.publish("识别任务类型", f"已核对 {len(results)}/{len(selections)} 项。",
+                             chapter=chapter.title, title="", position=0, duration=0)
+                try:
+                    if chapter.locked or counts[chapter.key] != 1:
+                        raise NeedsUser("章节尚未解锁或编号重复。")
+                    items = self._batch_items(chapter, entries)
+                except NeedsUser as exc:
+                    for entry in entries:
+                        self._batch_error(entry, str(exc))
+                        results.append("missing")
+                    self.publish("已保留未能定位的任务")
+                    continue
+                if rescan:
+                    for entry in entries:
+                        self.checkpoint()
+                        try:
+                            results.append(self._rescan_item(items, entry))
+                        except NeedsUser as exc:
+                            self._batch_error(entry, str(exc))
+                            results.append("missing")
+                    self.publish("正在重新识别", f"已核对 {len(results)}/{len(selections)} 项，仅更新本机分类。")
+                    continue
+                self._classify_legacy(chapter, items)
+                replay = {(e.section, e.item) for e in entries if e.action == "replay"}
+                if replay:
+                    if any(key not in self.issues or self.issues[key]["kind"] == "other" for key in replay):
+                        raise NeedsUser(STALE)
+                    merged = self._retry_items(chapter, replay, items)
+                    if merged:
+                        results.append("discussion")
+                        if len(merged) > 1:
+                            results.append("merged")
+                    results.extend("pending" if key in self.issues else "replayed" for key in replay - merged)
+                for entry in entries:
+                    if entry.action == "replay":
+                        continue
+                    self.checkpoint()
+                    try:
+                        results.append(self._batch_item(chapter, items, entry))
+                    except NeedsUser as exc:
+                        self._batch_error(entry, str(exc))
+                        results.append("missing")
+                    self.publish("核对所选任务", f"已核对 {len(results)}/{len(selections)} 项。")
+            for entries in wanted.values():
+                for entry in entries:
+                    self._batch_error(entry, "未找到原小节，请重新核实课程目录。")
+                    results.append("missing")
+        finally:
+            self.snapshot.update(self._previous, paused=False)
+        counts = Counter(results)
+        summary = "，".join(f"{label} {counts[key]}" for key, label in (
+            ("quiz", "章节测验"), ("discussion", "章节讨论"), ("merged", "合并重复提示"), ("homework", "保留为作业"),
+            ("replayed", "已核对视频"), ("passed", "已达标"), ("submitted", "已提交"),
+            ("graded", "已批阅"), ("replied", "已发表"), ("confirm", "待确认"),
+            ("pending", "待处理"), ("unknown", "待核实"), ("off", "未开启"),
+            ("other", "其他类型"), ("closed", "已关闭"), ("missing", "未定位")
+        ) if counts[key])
+        if rescan:
+            hint = "。可点「只选测验」再处理所选。" if counts["quiz"] else "。未播放或提交。"
+            self.publish(f"已重新识别 {len(results)} 项", summary + hint)
+        elif all(e.action == "verify" for e in selections):
+            verified = sum(counts[s] for s in ("passed", "submitted", "graded", "replied"))
+            unresolved = counts["unknown"] + counts["missing"]
+            kinds = {e.kind for e in selections}
+            label = ("测验已提交" if kinds == {"quiz"} else
+                     "讨论已发表" if kinds == {"discussion"} else "已提交或发表")
+            title = f"核实完毕 · {label} {verified} 项" if verified else "核实结束"
+            if unresolved:
+                title += f" · 仍待核实 {unresolved} 项"
+            self.publish(title, summary + "。本次仅核实，未重复发送。")
+        else:
+            title = f"已处理所选 {len(results)} 项"
+            if counts["unknown"]:
+                title += f" · 待核实 {counts['unknown']} 项"
+            elif counts["missing"]:
+                title += f" · 未定位 {counts['missing']} 项"
+            elif counts["confirm"]:
+                title += f" · 待确认 {counts['confirm']} 项"
+            self.publish(title, summary)
+
+    def task_action(self, key, selection=None, **request):
+        """单项操作仅定位原入口，不播放视频、不执行相邻任务。"""
+        self._selective = True
+        if selection is None:
+            row = self.tasks.store.detail(key)
+            request.update(key=key, type=row.get("type"), state=row.get("state"))
+            selection = prepare_task(request, self.tasks.store, self.tasks.options)
+        if selection.key != key:
+            raise NeedsUser(STALE)
+        try:
+            chapters = [c for c in self._call(self.web.chapters)
+                        if c.key == selection.section and not c.locked]
+            if len(chapters) != 1:
+                raise NeedsUser("找不到原小节，请重新扫描。")
+            chapter = chapters[0]
+            items = self._batch_items(chapter, [selection])
+            state = self._batch_item(chapter, items, selection)
+        finally:
+            self.snapshot.update(self._previous, paused=False)
+        title = {"submitted": "测验已提交", "graded": "测验已批阅", "passed": "任务已达标",
+                 "replied": "回复已发表", "confirm": "已保存草稿 · 待确认", "pending": "待处理",
+                 "off": "未开启", "closed": "已关闭"}.get(state)
+        uncertain = "未确认提交" if selection.kind == "quiz" else "未确认发表"
+        self.publish(title or f"待核实 · {uncertain}", self.tasks.store.detail(key).get("reason", ""))
+
     def run(self):
         self.publish("正在读取章节", save=False)
         chapters = self._call(self.web.chapters)
         if not chapters:
             raise NeedsUser("未读取到章节目录，请检查登录和课程开放情况。")
+        self.ordinary_seen.clear()
         resume, item = self.cursor if len(self.cursor) == 2 else ("", "")
         start = next((i for i, c in enumerate(chapters) if c.key == resume), 0)
         order = chapters[start:] + chapters[:start]
@@ -381,16 +776,25 @@ class VideoRun:
             self._section(chapter, item if chapter.key == resume else "")
         self.complete = len(self.scanned) == len(chapters)
         valid = {c.key for c in chapters}
-        self.issues = {k: v for k, v in self.issues.items() if k[0] in valid}
+        for key, row in list(self.issues.items()):
+            if key[0] not in valid:
+                if row.get("kind") == "other":
+                    self.issues.pop(key)
+                else:
+                    self._unresolved(key, "原章节未找到，请核对课程目录。")
         self.records = {k: v for k, v in self.records.items() if k in valid}
         self.cursor = []
         total, done = len(self.index), sum(v is True for v in self.index.values())
-        if total and total == done and self.complete and not self.incomplete:
+        if (total or self.ordinary_seen) and total == done and self.complete and not self.incomplete:
             self.publish("核对章节范围")
             if {c.key for c in self._call(self.web.chapters)} != valid:
                 self._issue(chapters[0], None, "章节目录已变化，请重新扫描。", "unknown")
         if self.incomplete or not self.complete:
             label, detail = "仍有待核实项", "未能完整确认全部任务，请查看待核实清单。"
+        elif self.ordinary_seen - self.ordinary_completed:
+            label, detail = "本轮已结束", "仍有普通视频未播完，请查看待处理清单。"
+        elif not total and self.ordinary_seen:
+            label, detail = "普通视频已播完", "仅统计本机播放记录，其他任务请查看章节清单。"
         elif not total:
             label, detail = "未发现视频任务点", "本轮没有需要连播的视频。"
         elif total == done:

@@ -209,7 +209,7 @@ class BrowserTest(unittest.TestCase):
         self.cards["101"] = '<section class="ans-cc"><video></video></section><script>setTimeout(()=>document.querySelector("section").innerHTML+=' + repr(video("A").strip()) + ',300)</script>'
         self.cards["102"] = '<div class="ans-attach-ct"><div class="ans-job-icon"></div><iframe srcdoc=""></iframe></div>'
         first, second, _ = self.adapter.chapters()
-        self.assertEqual([i.kind for i in self.adapter.items(first)], ["video"])
+        self.assertEqual([i.kind for i in self.adapter.items(first)], ["ordinary", "video"])
         self.assertEqual(self.adapter.items(second)[0].kind, "unknown")
 
     def test_sidebar_with_stale_top_url_and_empty_summary(self):

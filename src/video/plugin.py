@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 from time import monotonic
+import sqlite3
 
 from playwright.sync_api import Error, sync_playwright
 
@@ -10,7 +11,11 @@ from src.config.semester import account_id
 from src.core.auth import launch_window
 from src.plugins.base import BasePlugin
 from src.video.audio import PlaybackAudio
+from src.video.batch import pending_without_duplicates
 from src.video.browser import ChaoxingBrowser
+from src.video.chapter_ai import ChapterAI
+from src.video.chapter_store import ChapterStore, PopupHistory, settings
+from src.video.chapters import ChapterTasks
 from src.video.models import AccountChanged, Blocked, NeedsUser, SessionChanged, VideoQuiz
 from src.video.runner import VideoRun
 from src.video.storage import VideoStore, make_scope, normalize_courses
@@ -28,10 +33,11 @@ def open_browser(pw, visible, *, hidden=False):
 
 class VideoPlugin(BasePlugin):
     name = "视频连播"
-    version = "1.2.0"
+    version = "1.3.6"
 
     def __init__(self, engine):
         self.engine = engine
+        self.scopes = set()
         self.pw = self.browser = self.context = self.web = self.run = None
         self.syncing = False
         self.course = None
@@ -82,6 +88,7 @@ class VideoPlugin(BasePlugin):
 
     def sync(self):
         self.syncing = True
+        self.scopes.clear()
         if not self.engine.auth._is_valid():
             self.engine.invalidate_video_login()
         self.engine._ensure_login()
@@ -103,12 +110,23 @@ class VideoPlugin(BasePlugin):
         store = VideoStore(self.engine._get_db())
         for course in courses:
             saved = store.load(course["scope"])
+            chapters = ChapterStore(store.db, course["scope"])
+            course["ai"] = chapters.options()
+            chapters.migrate_quiz_drafts()
+            chapters.migrate_unsent_discussions()
+            rows = chapters.summaries()
+            if rows:
+                if saved.get("pending"):
+                    saved["pending"] = pending_without_duplicates(saved["pending"], rows)
+                saved["tasks"] = rows
             if saved and not saved.get("finished"):
                 saved.update(status="可继续播放", message="启动后将核对学习通的最新进度。", paused=False)
-            course["saved"] = {k: v for k, v in saved.items() if k not in ("cursor", "records")}
+            course["saved"] = {k: v for k, v in saved.items() if k not in
+                               ("cursor", "records", "ordinary_seen", "ordinary_completed")}
+        self.scopes = {c["scope"] for c in courses}
         self.engine.video_courses.emit(courses)
 
-    def start(self, selected, *, hidden=True, muted=True, targets=None):
+    def start(self, selected, *, hidden=True, muted=True, targets=None, task=None, batch=None):
         self.engine.video_update.emit(dict(status="核对课程和账号", message="正在打开播放窗口。"))
         if not self.engine.auth._is_valid():
             raise AccountChanged("登录已失效，请重新同步课程。")
@@ -121,12 +139,52 @@ class VideoPlugin(BasePlugin):
         self._check_identity_at = 0
         self.web = ChaoxingBrowser(self.context, course, self.checkpoint,
                                     window_hidden=lambda: self.hidden)
-        self.run = VideoRun(self.web, course["scope"], VideoStore(self.engine._get_db()),
-                            self.engine.video_update.emit, self.checkpoint, self.interrupt)
-        if targets is None:
+        db = self.engine._get_db()
+        store = ChapterStore(db, course["scope"])
+        stored = store.options()
+        enabled = {k: v and stored[k] for k, v in settings(selected.get("ai") or {}).items()}
+        if targets is not None:
+            enabled.update(quiz=False, discussion=False)
+        if batch and all(entry.action == "rescan" for entry in batch):
+            enabled = dict.fromkeys(enabled, False)
+        ai = ChapterAI(self.checkpoint)
+        tasks = ChapterTasks(self.web, store, enabled, ai, self.check_identity)
+        if batch is not None and not any(entry.action == "replay" for entry in batch):
+            enabled["popup"] = False
+        if enabled["popup"] and task is None:
+            def check_popup():
+                self.check_identity()
+                if not store.options()["popup"]:
+                    raise VideoQuiz("本课程的弹题功能已关闭。")
+
+            def answer_popup(question):
+                check_popup()
+                self.run.publish("处理视频弹题", "正在核对当前播放器中的题目。", save=False)
+                answer = ai.answer(question)
+                check_popup()
+                return answer
+
+            self.web.quiz_handler = answer_popup
+            self.web.before_quiz_submit = check_popup
+            self.web.popup_history = PopupHistory(store)
+        self.run = VideoRun(self.web, course["scope"], VideoStore(db),
+                            self.engine.video_update.emit, self.checkpoint, self.interrupt,
+                            tasks=tasks, popup_enabled=enabled["popup"])
+        tasks.progress = lambda message: self.run.publish("处理章节任务", message, save=False)
+        if batch is not None:
+            self.run.batch(batch)
+        elif task is not None:
+            self.run.task_action(**task)
+        elif targets is None:
             self.run.run()
         else:
             self.run.retry(targets)
+
+    def check_identity(self):
+        self.checkpoint()
+        uid = account_id(self.context)
+        if not uid or make_scope(uid, self.course) != self.course["scope"]:
+            raise AccountChanged("无法核实原登录账号，请重新同步课程。")
 
     def checkpoint(self):
         if self.web is not None and self.web.page.is_closed():
@@ -187,6 +245,8 @@ class VideoPlugin(BasePlugin):
             self.engine.video_courses.emit([])
         if self.run:
             try:
+                if self.run.tasks:
+                    self.run.tasks.rows = self.run.tasks.store.summaries()
                 self.run.publish(status, message, paused=False)
                 return
             except Exception:
@@ -200,6 +260,9 @@ class VideoPlugin(BasePlugin):
         # Playwright 原始异常可能包含带登录参数的 URL，不写入历史日志。
         if isinstance(exc, (NeedsUser, Blocked, SessionChanged)):
             reason = str(exc)
+        elif isinstance(exc, sqlite3.Error):
+            reason = "本地记录读写失败，已停止本轮操作。请检查磁盘空间和程序目录权限。"
+            self.engine.video_notice.emit(reason)
         elif isinstance(exc, Error):
             reason = "浏览器或网络连接中断，请确认播放窗口和登录状态后重试。"
         elif "登录" in str(exc):
@@ -208,6 +271,7 @@ class VideoPlugin(BasePlugin):
             reason = f"视频任务中断（{type(exc).__name__}），请重试。"
         self._end("同步失败" if self.syncing else "连播中断", reason)
         if isinstance(exc, AccountChanged):
+            self.scopes.clear()
             self.engine.video_courses.emit([])
             self.engine.video_update.emit(dict(status="连播中断", message=reason))
         self.engine._log("WARN", "视频连播 · " + reason)
