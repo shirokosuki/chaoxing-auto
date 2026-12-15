@@ -3,24 +3,23 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-import re
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPainter, QColor
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-                               QMessageBox, QPlainTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout,
+                               QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+                               QVBoxLayout, QWidget)
 
 from src.core.signals import signals
 from src.ui.widgets.common import Card, FlatButton, PageHeader
 from src.ui.theme import icon
+from src.utils.log_privacy import redact_log_text
 
 
 def _entry(level, message, timestamp=None):
     level = str(level).upper()
     stamp = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    # 页面或网络异常中可能带有包含登录状态的完整地址。
-    text = re.sub(r'(https?://[^\s?]+)\?[^\s]+', r'\1?…', str(message))
-    text = re.sub(r'(?i)\b(?:sk-|Bearer\s+)[a-z0-9_.-]{8,}', '***', text)
+    text = redact_log_text(str(message))
     return stamp, ("WARNING" if level == "WARN" else level), text.strip()
 
 
@@ -93,6 +92,12 @@ class LogsTab(QWidget):
         lay.setContentsMargins(28, 24, 28, 24)
         lay.setSpacing(18)
         header = PageHeader("运行日志", "查看最近 500 条记录，按时间顺序显示。")
+        self.btn_copy = header.add(FlatButton("复制当前结果"))
+        self.btn_copy.setIcon(icon("clipboard"))
+        self.btn_copy.setMinimumWidth(self.btn_copy.sizeHint().width())
+        self._copy_timer = QTimer(self)
+        self._copy_timer.setSingleShot(True)
+        self._copy_timer.timeout.connect(lambda: self.btn_copy.setText("复制当前结果"))
         self.btn_export = header.add(FlatButton("导出当前结果"))
         self.btn_export.setIcon(icon("download"))
         lay.addWidget(header)
@@ -103,10 +108,17 @@ class LogsTab(QWidget):
         self.search.setPlaceholderText("搜索日志内容或时间")
         self.search.addAction(icon("search"), QLineEdit.LeadingPosition)
         self.search.setClearButtonEnabled(True)
+        self.source_filter = QComboBox()
+        self.source_filter.setAccessibleName("日志来源")
+        self.source_filter.setMinimumWidth(128)
+        self.source_filter.addItem("全部来源", "")
+        self.source_filter.addItem("视频连播", "视频连播 · ")
         self.filter = QComboBox()
+        self.filter.setAccessibleName("日志级别")
         self.filter.setMinimumWidth(138)
         self.filter.addItems(["全部", "INFO", "WARNING", "ERROR", "DEBUG"])
         top.addWidget(self.search, 1)
+        top.addWidget(self.source_filter)
         top.addWidget(self.filter)
         box.layout().addLayout(top)
         self.text = QPlainTextEdit()
@@ -116,8 +128,11 @@ class LogsTab(QWidget):
         box.layout().addWidget(self.text, 1)
         self.summary = box.add(QLabel())
         self.summary.setObjectName("muted")
+        self.summary.setWordWrap(True)
+        self.source_filter.currentIndexChanged.connect(self._render)
         self.filter.currentTextChanged.connect(self._render)
         self.search.textChanged.connect(self._render)
+        self.btn_copy.clicked.connect(self._copy_results)
         self.btn_export.clicked.connect(self._export_dialog)
         self._render()
         signals.log.connect(self.append)
@@ -128,15 +143,23 @@ class LogsTab(QWidget):
 
     def _render(self):
         flt = self.filter.currentText()
+        prefix = self.source_filter.currentData()
         query = self.search.text().casefold().strip()
         out = [f"{stamp}    [{level}]   {msg}" for stamp, level, msg in self._lines
-               if (flt == "全部" or level == flt) and query in f"{stamp} {msg}".casefold()]
+               if msg.startswith(prefix) and (flt == "全部" or level == flt)
+               and query in f"{stamp} {msg}".casefold()]
         bar = self.text.verticalScrollBar()
         previous = bar.value() if bar.value() < bar.maximum() else None
         self.text.setPlainText("\n\n".join(out))
         bar.setValue(previous if previous is not None else bar.maximum())
         self.summary.setText(f"显示 {len(out)} 条记录    ·    日志可能包含课程和作业名称，分享前请检查。")
+        self.btn_copy.setEnabled(bool(out))
         self.btn_export.setEnabled(bool(out))
+
+    def _copy_results(self):
+        QApplication.clipboard().setText(self.text.toPlainText())
+        self.btn_copy.setText("已复制")
+        self._copy_timer.start(1800)
 
     def export_to(self, path):
         Path(path).write_text(self.text.toPlainText() + "\n", encoding="utf-8")

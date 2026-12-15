@@ -31,8 +31,9 @@ def _revision(info):
 
 
 class ChapterTasks:
-    def __init__(self, web, store, options, ai, guard, factory=_form):
+    def __init__(self, web, store, options, ai, guard, factory=_form, *, log=None):
         self.web, self.store, self.options = web, store, options
+        self.log = log or (lambda level, message: None)
         self.ai, self.guard, self.factory = ai, guard, factory
         self.rows = store.summaries()
         self.visited = set()
@@ -41,6 +42,12 @@ class ChapterTasks:
     def _save(self, row, state, reason="", *, reserve=False):
         row.update(state=state, reason=reason or STATUS.get(state, ""))
         self.store.save(row, reserve=reserve)
+        if reserve:
+            self._log_task(row, "INFO", "已记录发送凭据，正在等待平台确认。")
+
+    def _log_task(self, row, level, message):
+        label = "章节讨论" if row["type"] == "discussion" else "章节测验"
+        self.log(level, f"{row['chapter']} · {label} · {message}")
 
     def _check(self, kind):
         self.guard()
@@ -150,8 +157,8 @@ class ChapterTasks:
             self.progress("已核实置顶话题和本人回复，正在生成简短回复。")
             try:
                 reply = self.ai.discussion(topic)
-            except NeedsUser:
-                self._save(row, "pending", "模型未能生成简短回复，可稍后重试。")
+            except NeedsUser as exc:
+                self._save(row, "pending", f"{exc}本次未发表，可重试。")
                 return
             self._check("discussion")
             row["text"] = normalize_reply(reply)
@@ -290,6 +297,7 @@ class ChapterTasks:
         else:
             def inspect(read_only):
                 self.guard()
+                self._log_task(row, "INFO", "仅核实平台结果。" if read_only else "正在读取任务。")
                 with self.factory(self.web, chapter, item) as form:
                     info = form.read()
                     if not self._inspect(row, info, read_only, explicit_verify=explicit_verify):
@@ -320,3 +328,7 @@ class ChapterTasks:
                     pass
         self.visited.add(identity)
         self.rows = self.store.summaries()
+        state = row.get("state")
+        if state != prior or action not in ("auto", "discover") or state in ("pending", "unknown"):
+            level = "WARN" if state in ("pending", "unknown") else "INFO"
+            self._log_task(row, level, row.get("reason") or "本次未获得明确的处理结果。")

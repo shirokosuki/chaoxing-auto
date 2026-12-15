@@ -10,7 +10,7 @@ from test_video_runner import Store, END, StopRun, INTRO, LOGIC, video
 from src.video.models import Blocked, Item, QuizUncertain, VideoQuiz
 from src.video.batch import pending_without_duplicates, prepare_batch
 from src.video.runner import VideoRun, Timing
-from src.video.chapter_store import ChapterStore, digest
+from src.video.chapter_store import ChapterStore, PopupHistory, digest
 from src.video.chapters import ChapterTasks
 from src.video.storage import VideoStore
 from test_chapter_actions import Form, form_data, QUIZ, OPTIONS, REVIEW, TOPIC
@@ -106,6 +106,39 @@ class MixedTests(unittest.TestCase):
         tasks = Mock(rows=[])
         self.run_course(tasks=tasks, popup_enabled=True).retry([(INTRO.key, "v")])
         tasks.process.assert_not_called()
+        self.assertEqual(self.store.load(self.scope)["cursor"], [LOGIC.key, "B"])
+
+    def test_selected_batch_popup_replay_preserves_receipt_and_rechecks_pass(self):
+        db = Database(":memory:")
+        self.addCleanup(db.close)
+        store = ChapterStore(db, self.scope)
+        history = PopupHistory(store)
+        stamp = ((INTRO.key, "v"), "existing-question")
+        history.add(stamp)
+        self.sections[INTRO] = [video("v"), QUIZ]
+        self.store.save(self.scope, dict(done=0, total=1, cursor=[LOGIC.key, "B"], pending=[
+            dict(section_id=INTRO.key, item_id="v", kind="unknown", counted=True)]))
+        self.web.passed.side_effect = [False, True]
+        self.web.poll.side_effect = [QuizUncertain("该弹题已有发送记录"), END]
+        tasks = ChapterTasks(self.web, store, OPTIONS, Mock(), lambda: None)
+        run = self.run_course(tasks=tasks, popup_enabled=True)
+
+        def handle(reason):
+            run.report_pause(reason)
+            self.assertIn(stamp, history)
+            self.assertTrue(run.snapshot["paused"])
+            run.report_resume()
+
+        self.interrupt.side_effect = handle
+        req = dict(action="replay", section_id=INTRO.key, item_id="v")
+        run.batch(prepare_batch([req], run.issues, store, OPTIONS))
+        self.interrupt.assert_called_once()
+        self.web.play.assert_called_once()
+        self.web.resume_after_quiz.assert_called_once()
+        self.assertEqual(self.web.passed.call_count, 2)
+        self.assertEqual(run.snapshot["pending"], [])
+        self.assertEqual(run.snapshot["done"], 1)
+        self.assertIn(stamp, PopupHistory(store))
         self.assertEqual(self.store.load(self.scope)["cursor"], [LOGIC.key, "B"])
 
     def _old_bbs(self):

@@ -10,7 +10,7 @@ from playwright.sync_api import Error
 from src.core.auth import launch_window
 from src.core.engine import AutomationEngine
 from src.db.db import Database
-from src.video.models import AccountChanged, Blocked, Chapter, Item, VideoQuiz
+from src.video.models import AccountChanged, Blocked, Chapter, Item, NeedsUser, QuizUncertain, VideoQuiz
 from src.video.plugin import account_id
 from src.video.storage import VideoStore, make_scope, normalize_courses
 
@@ -34,6 +34,92 @@ class PluginTests(unittest.TestCase):
         self.lists, self.status = [], []
         self.eng.video_courses.connect(self.lists.append)
         self.eng.video_update.connect(self.status.append)
+
+    def test_video_log_is_live_persistent_and_not_written_every_poll(self):
+        events = []
+        self.eng.log.connect(lambda level, message: events.append((level, message)))
+        self.plugin.sync()
+        self.plugin.cleanup()
+        with patch("src.video.plugin.ChaoxingBrowser") as browser, patch("src.video.runner.VideoRun._delay"):
+            web = browser.return_value
+            web.page.is_closed.return_value = False
+            web.chapters.return_value = [Chapter("c", "5.2 示例")]
+            web.items.return_value = [Item("v", "4.13.mp4", passed=False)]
+            web.passed.side_effect = [False, True]
+            web.poll.side_effect = [dict(position=i, duration=60, ended=i == 60) for i in range(61)]
+            self.plugin.start(self.lists[-1][0])
+        entries = [(e["level"], e["message"]) for e in reversed(self.eng._db.list_logs())]
+        self.assertEqual(entries, events)
+        self.assertLess(len(entries), 15)
+        logs = "\n".join(msg for _, msg in entries if msg.startswith("视频连播 · "))
+        self.assertIn("已同步 1 门课程", logs)
+        self.assertIn("「演示」 5.2 示例 · 4.13.mp4 · 正在连播", logs)
+        self.assertIn("平台已确认视频达标", logs)
+        self.assertNotIn(self.scope, logs)
+        self.assertNotIn(COURSE["href"], logs)
+
+    def test_video_log_reports_failed_discussion_without_topic_answer_or_secrets(self):
+        from test_chapter_actions import Form
+        self.plugin.sync()
+        self.plugin.cleanup()
+        course = self.lists[-1][0]
+        course["ai"].update(discussion=True, auto_submit=True)
+        self.eng.video_save_options(course, course["ai"])
+        topic = Item("i", "不应记录的话题", "discussion", resource="discussion-1")
+        form = Form(dict(id=topic.resource, topic=topic.title, status="open"))
+        with patch("src.video.plugin.ChaoxingBrowser") as browser, patch(
+                "src.video.discussion.Discussion", return_value=form), patch(
+                "src.video.chapter_ai.ChapterAI._provider") as provider:
+            web = browser.return_value
+            web.page.is_closed.return_value = False
+            web.chapters.return_value = [Chapter("c", "2.3 示例")]
+            web.items.return_value = [topic]
+            provider.return_value.chat.return_value = "密" * 186
+            self.plugin.start(course)
+        self.assertEqual(form.count, 0)
+        self.plugin.failed(Error("sensitive details https://private.site"))
+        self.plugin._log("WARN", "token=hidden-value uid=445566 https://private.site")
+        rows = self.eng._db.list_logs()
+        logs = "\n".join(e["message"] for e in rows)
+        self.assertIn("2.3 示例 · 章节讨论 · 模型回复有 186 字", logs)
+        self.assertIn("正在重试一次", logs)
+        self.assertTrue(any(e["level"] == "ERROR" and "连播中断" in e["message"] for e in rows))
+        for secret in (topic.title, "密密", "sensitive", "private.site", "hidden-value", "445566"):
+            self.assertNotIn(secret, logs)
+
+    def test_replay_log_reports_receipt_and_pause_without_disclosing_popup_contents(self):
+        self.plugin.sync()
+        self.plugin.cleanup()
+        course = self.lists[-1][0]
+        course["ai"].update(popup=True)
+        self.eng.video_save_options(course, course["ai"])
+        VideoStore(self.eng._db).save(self.scope, dict(
+            cursor=["later", "video"], pending=[dict(section_id="5", item_id="v", kind="unknown",
+            chapter="5.2 示例", title="4.13.mp4", reason="该弹题已有发送记录")]))
+        hold = self.plugin.hold
+        def acknowledge(reason):
+            hold(reason)
+            self.eng.resume()
+        with patch("src.video.plugin.ChaoxingBrowser") as browser, patch("src.video.runner.VideoRun._delay"), \
+                patch.object(self.plugin, "hold", side_effect=acknowledge), \
+                patch("src.video.plugin.ChapterAI") as ai:
+            web = browser.return_value
+            web.page.is_closed.return_value = False
+            web.chapters.return_value = [Chapter("5", "5.2 示例")]
+            web.items.return_value = [Item("v", "4.13.mp4", passed=False)]
+            web.passed.side_effect = [False, True]
+            web.play.side_effect = QuizUncertain("已有发送记录")
+            web.poll.return_value = dict(ended=True, position=60)
+            self.plugin.start(course, hidden=False, targets=[("5", "v")])
+            web.resume_after_quiz.assert_called_once()
+            ai.return_value.answer.assert_not_called()
+            ai.return_value.answer.side_effect = NeedsUser("模型请求失败。")
+            with self.assertRaisesRegex(VideoQuiz, "模型请求失败"):
+                web.quiz_handler(Mock(type_name="判断题", stem="不应记录的题目"))
+        logs = "\n".join(e["message"] for e in self.eng._db.list_logs())
+        self.assertIn("5.2 示例 · 4.13.mp4 · 已暂停。弹题已有发送记录", logs)
+        self.assertIn("已恢复原播放器", logs)
+        self.assertNotIn("不应记录的题目", logs)
 
     def test_sync_and_readback_are_scoped(self):
         store = VideoStore(self.eng._db)
@@ -355,11 +441,13 @@ class PluginTests(unittest.TestCase):
             page.items.return_value = [Item("V1", "概述", passed=False)]
             page.passed.side_effect = [False, True]
             page.poll.side_effect = [VideoQuiz("出现弹题"), dict(ended=True, position=12, duration=12)]
-            page.resume.side_effect = [VideoQuiz("未处理"), None]
+            page.resume_after_quiz.side_effect = [VideoQuiz("未处理"), None]
             with patch.object(self.eng, "_launch", side_effect=lambda job, **kw: self.eng._perform_video(job)):
                 self.eng.video_retry(self.course, [("1", "V1")], muted=False)
             self.plugin._open.assert_called_once_with(visible=True, hidden=False, muted=False)
             self.assertEqual(self.plugin.hold.call_count, 2)
+            self.assertEqual(page.resume_after_quiz.call_count, 2)
+            page.resume.assert_not_called()
             page.play.assert_called_once()
             self.assertEqual(self.status[-1]["pending"], [])
             self.assertEqual(self.status[-1]["position"], 5)

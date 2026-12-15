@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.core.fetcher import Question
 from src.db.db import Database
-from src.video.chapter_ai import ChapterAI, normalize
+from src.video.chapter_ai import ChapterAI, normalize, normalize_reply
 from src.video.chapter_store import ChapterStore, PopupHistory, digest
 from src.video.chapters import ChapterTasks
 from src.video.models import AccountChanged, Chapter, Item, NeedsUser
@@ -393,6 +393,41 @@ class Actions(unittest.TestCase):
         self.tasks().process(Chapter("s2","同一讨论"), TOPIC)
         self.assertEqual(self.form.count, 1)
         self.ai.discussion.assert_called_once_with("节约有什么好处？")
+
+    def test_discussion_reply_length_limit(self):
+        text = "答" * 150
+        self.assertEqual(normalize_reply(" " + text + "\n"), text)
+        self.assertEqual(normalize_reply(text + "。"), "")
+
+    def test_discussion_retries_with_shorter_prompt_and_posts_once(self):
+        provider = Mock()
+        provider.chat.side_effect = ["答" * 151, " 可以减少浪费。 "]
+        self.ai = ChapterAI(lambda: None, provider)
+        self.form.data = dict(id=TOPIC.resource, topic="节约有什么好处？", status="open")
+        self.form.result = "replied"
+        self.assertEqual(self.run_item(TOPIC)["state"], "replied")
+        first, retry = (call.args[0] for call in provider.chat.call_args_list)
+        self.assertEqual(first[1], retry[1])
+        self.assertIn("精简", retry[0]["content"])
+        self.assertNotEqual(first[0], retry[0])
+        self.assertEqual((self.form.count, self.form.text), (1, "可以减少浪费。"))
+
+    def test_discussion_invalid_replies_and_provider_errors_stay_pending(self):
+        for result, reason in [("答" * 151, "151 字"), (RuntimeError("secret-key"), "模型请求失败")]:
+            with self.subTest(reason=reason):
+                self.store = ChapterStore(self.db, digest("discussion", reason))
+                self.store.save_options(OPTIONS)
+                self.form = Form(dict(id=TOPIC.resource, topic="问题", status="open"))
+                provider = Mock()
+                provider.chat.side_effect = [result, result]
+                self.ai = ChapterAI(lambda: None, provider)
+                row = self.run_item(TOPIC)
+                self.assertEqual(provider.chat.call_count, 2)
+                self.assertEqual((row["state"], row["text"]), ("pending", ""))
+                self.assertIn(reason, row["reason"])
+                self.assertNotIn("secret-key", str(row))
+                self.assertFalse(self.form.count)
+                self.assertFalse(self.store.receipt("discussion", TOPIC.resource))
 
     def test_discussion_manual_confirm_edited_and_retry(self):
         for action in ("confirm", "retry"):

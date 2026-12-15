@@ -10,6 +10,8 @@ from playwright.sync_api import Error, sync_playwright
 from src.config.semester import account_id
 from src.core.auth import launch_window
 from src.plugins.base import BasePlugin
+from src.utils.constants import APP_VERSION
+from src.utils.log_privacy import redact_log_text
 from src.video.audio import PlaybackAudio
 from src.video.batch import pending_without_duplicates
 from src.video.browser import ChaoxingBrowser
@@ -33,7 +35,7 @@ def open_browser(pw, visible, *, hidden=False):
 
 class VideoPlugin(BasePlugin):
     name = "视频连播"
-    version = "1.3.6"
+    version = APP_VERSION
 
     def __init__(self, engine):
         self.engine = engine
@@ -45,6 +47,14 @@ class VideoPlugin(BasePlugin):
         self.window = self.audio = None
         self.hidden = False
         self._check_window_at = 0
+
+    def _log(self, level, message):
+        # 日志故障不能打断发送和回读，也不能触发重试。
+        with suppress(Exception):
+            name = (self.course or {}).get("name", "")
+            prefix = f"「{name}」 " if name else ""
+            text = redact_log_text(" ".join((prefix + message).split()))
+            self.engine._log(level, "视频连播 · " + text[:500])
 
     def _open(self, visible, *, hidden=False, muted=False):
         self.pw = sync_playwright().start()
@@ -70,6 +80,7 @@ class VideoPlugin(BasePlugin):
         if not self.window.hide():
             self.hidden = False
             self.window.show()
+            self._log("WARN", "无法隐藏播放窗口，已改为显示。")
             self.engine.video_update.emit(dict(window_hidden=False, message="无法隐藏播放窗口，已改为显示。"))
 
     def _list(self):
@@ -88,6 +99,7 @@ class VideoPlugin(BasePlugin):
 
     def sync(self):
         self.syncing = True
+        self._log("INFO", f"开始同步课程（{self.version}）。")
         self.scopes.clear()
         if not self.engine.auth._is_valid():
             self.engine.invalidate_video_login()
@@ -125,8 +137,12 @@ class VideoPlugin(BasePlugin):
                                ("cursor", "records", "ordinary_seen", "ordinary_completed")}
         self.scopes = {c["scope"] for c in courses}
         self.engine.video_courses.emit(courses)
+        self._log("INFO", f"已同步 {len(courses)} 门课程，已读取本地进度。")
 
     def start(self, selected, *, hidden=True, muted=True, targets=None, task=None, batch=None):
+        mode = (f"批量处理 {len(batch)} 项" if batch is not None else "处理单个章节任务" if task is not None
+                else f"重播所选 {len(targets)} 项" if targets is not None else "课程连播")
+        self._log("INFO", f"开始{mode}（{self.version}），正在核对课程和账号。")
         self.engine.video_update.emit(dict(status="核对课程和账号", message="正在打开播放窗口。"))
         if not self.engine.auth._is_valid():
             raise AccountChanged("登录已失效，请重新同步课程。")
@@ -147,11 +163,16 @@ class VideoPlugin(BasePlugin):
             enabled.update(quiz=False, discussion=False)
         if batch and all(entry.action == "rescan" for entry in batch):
             enabled = dict.fromkeys(enabled, False)
-        ai = ChapterAI(self.checkpoint)
-        tasks = ChapterTasks(self.web, store, enabled, ai, self.check_identity)
-        if batch is not None and not any(entry.action == "replay" for entry in batch):
+        if task is not None or (batch is not None and not any(entry.action == "replay" for entry in batch)):
             enabled["popup"] = False
-        if enabled["popup"] and task is None:
+        options = (("popup", "视频弹题"), ("quiz", "章节测验"), ("discussion", "章节讨论"))
+        switches = "、".join(label for key, label in options if enabled[key])
+        submit = "自动提交" if enabled["auto_submit"] else "逐项确认"
+        self._log("INFO", f"{mode}，{'隐藏窗口' if hidden else '显示窗口'}，{'静音' if muted else '有声'}。"
+                  f"本次启用 {switches or '无 AI 功能'}。测验和讨论按课程设置{submit}。")
+        ai = ChapterAI(self.checkpoint, log=self._log)
+        tasks = ChapterTasks(self.web, store, enabled, ai, self.check_identity, log=self._log)
+        if enabled["popup"]:
             def check_popup():
                 self.check_identity()
                 if not store.options()["popup"]:
@@ -159,8 +180,12 @@ class VideoPlugin(BasePlugin):
 
             def answer_popup(question):
                 check_popup()
+                self.run.log_video("INFO", f"检测到视频弹题（{question.type_name}），正在生成答案。")
                 self.run.publish("处理视频弹题", "正在核对当前播放器中的题目。", save=False)
-                answer = ai.answer(question)
+                try:
+                    answer = ai.answer(question)
+                except NeedsUser as exc:
+                    raise VideoQuiz(f"视频弹题未能作答。{exc}") from exc
                 check_popup()
                 return answer
 
@@ -169,7 +194,7 @@ class VideoPlugin(BasePlugin):
             self.web.popup_history = PopupHistory(store)
         self.run = VideoRun(self.web, course["scope"], VideoStore(db),
                             self.engine.video_update.emit, self.checkpoint, self.interrupt,
-                            tasks=tasks, popup_enabled=enabled["popup"])
+                            tasks=tasks, popup_enabled=enabled["popup"], log=self._log)
         tasks.progress = lambda message: self.run.publish("处理章节任务", message, save=False)
         if batch is not None:
             self.run.batch(batch)
@@ -179,6 +204,8 @@ class VideoPlugin(BasePlugin):
             self.run.run()
         else:
             self.run.retry(targets)
+        snapshot = self.run.snapshot
+        self._log("INFO", f"{snapshot['status']}。{snapshot['message']}")
 
     def check_identity(self):
         self.checkpoint()
@@ -251,9 +278,11 @@ class VideoPlugin(BasePlugin):
                 return
             except Exception:
                 status, message = "进度未能保存", "请检查数据目录写入权限和磁盘空间。"
+                self._log("ERROR", f"{status}。{message}")
         self.engine.video_update.emit(dict(status=status, message=message))
 
     def stopped(self):
+        self._log("INFO", "已按要求停止同步。" if self.syncing else "已按要求停止本轮任务。")
         self._end("已停止", "下次启动会重新核对进度。" if self.run else "")
 
     def failed(self, exc):
@@ -274,7 +303,18 @@ class VideoPlugin(BasePlugin):
             self.scopes.clear()
             self.engine.video_courses.emit([])
             self.engine.video_update.emit(dict(status="连播中断", message=reason))
-        self.engine._log("WARN", "视频连播 · " + reason)
+        level = "WARN" if isinstance(exc, (NeedsUser, Blocked, SessionChanged)) else "ERROR"
+        stage = "同步失败" if self.syncing else "连播中断"
+        location = ""
+        if level == "ERROR":
+            # 只记录程序内部调用位置，不采集文件路径、局部变量或原始异常。
+            trace = exc.__traceback__
+            while trace:
+                module = trace.tb_frame.f_globals.get("__name__", "")
+                if module.startswith("src."):
+                    location = f" @ {module}.{trace.tb_frame.f_code.co_name} L{trace.tb_lineno}"
+                trace = trace.tb_next
+        self._log(level, f"{stage}（{type(exc).__name__}{location}） · {reason}")
 
     def cleanup(self):
         self.engine._close_browser(self.pw, self.browser, self.context)

@@ -628,10 +628,34 @@ class ChaoxingBrowser:
             self._guard()
             raise NeedsUser("播放控件不可用，请在学习通中检查。") from exc
 
-    def _click_play(self):
+    def resume_after_quiz(self):
+        """仅恢复暂停前的原播放器，不重新进入章节或再次触发弹题作答。"""
+        if not self._target or self._media is None:
+            raise NeedsUser("原播放器已关闭，请重新选择视频。")
+        chapter, item = self._target
+        try:
+            self.guard_task(chapter, item)
+            current = self._player(item)
+            if not current or not self._media.evaluate("(v, other) => v.isConnected && v === other", current):
+                raise NeedsUser("原播放器已变化，请重新选择视频。")
+            self._click_play(after_quiz=True)
+        except Error as exc:
+            self._guard()
+            raise NeedsUser("无法恢复原播放器，请重新选择视频。") from exc
+
+    def _click_play(self, *, after_quiz=False):
         media = self._media
         media.scroll_into_view_if_needed(timeout=3000)
-        state = self._state()
+        if after_quiz:
+            state = media.evaluate(dom.VIDEO_STATE)
+            if state["quiz"]:
+                raise VideoQuiz("弹题或答题结果仍在显示，请在播放窗口处理。")
+            if state["error"]:
+                raise NeedsUser("浏览器无法播放此视频，请检查网络或视频格式。")
+            if state["ended"]:
+                return
+        else:
+            state = self._state()
         if not state["paused"] and not state["ended"]:
             return
         root = media.query_selector('xpath=ancestor::*[contains(concat(" ",normalize-space(@class)," ")," video-js ")][1]')

@@ -7,7 +7,7 @@ from unittest.mock import Mock, call
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.video.models import Blocked, Chapter, Item, NeedsUser, VideoQuiz
+from src.video.models import Blocked, Chapter, Item, NeedsUser, QuizUncertain, VideoQuiz
 from src.video.runner import Timing, VideoRun
 
 
@@ -49,7 +49,8 @@ class VideoRunTests(unittest.TestCase):
             self.fail("连播调度长时间无结果")
 
     def create_run(self, *, timing=Timing(), checkpoint=lambda: None):
-        self.web = Mock(spec=["chapters", "items", "passed", "play", "poll", "pause", "resume"])
+        self.web = Mock(spec=["chapters", "items", "passed", "play", "poll", "pause", "resume",
+                              "resume_after_quiz"])
         self.web.chapters.return_value = list(self.sections)
         self.web.items.side_effect = self.sections.__getitem__
         self.web.poll.return_value = END
@@ -127,9 +128,99 @@ class VideoRunTests(unittest.TestCase):
         self.interrupt.side_effect = answer
         selected.retry([("intro", "A")])
         self.interrupt.assert_called_once()
-        self.web.resume.assert_called_once()
+        self.web.resume_after_quiz.assert_called_once()
+        self.web.resume.assert_not_called()
         self.assertFalse(selected.snapshot["pending"])
         self.assertEqual(selected.snapshot["done"], 1)
+
+    def test_selected_saved_popup_at_start_keeps_original_player(self):
+        state = self.save_legacy("A")
+        state["pending"][0].update(kind="unknown", counted=True)
+        state["records"]["intro"]["A"].update(kind="unknown", popup_attempted=True)
+        self.store.save("demo", state)
+        run = self.create_run()
+        run.popup_enabled = True
+        self.web.passed.side_effect = [False, True]
+        self.web.play.side_effect = QuizUncertain("已有发送记录")
+        self.web.resume_after_quiz.side_effect = [QuizUncertain("仍有弹题"), None]
+
+        def handle(reason):
+            self.assertIn("不会重复提交", reason)
+            run.report_pause(reason)
+            self.assertTrue(run.snapshot["paused"])
+            self.web.pause.assert_called_once()
+            with self.assertRaisesRegex(Blocked, "弹题"):
+                run.report_resume()
+            self.assertTrue(run.snapshot["paused"])
+            self.web.poll.assert_not_called()
+            run.report_resume()
+
+        self.interrupt.side_effect = handle
+        run.retry([("intro", "A")])
+        self.interrupt.assert_called_once()
+        self.web.play.assert_called_once()
+        self.web.poll.assert_called_once()
+        self.web.resume.assert_not_called()
+        self.assertEqual(self.web.resume_after_quiz.call_count, 2)
+        saved = self.store.load("demo")
+        self.assertEqual((saved["done"], saved["total"]), (6, 8))
+        self.assertEqual(saved["cursor"], state["cursor"])
+        self.assertFalse(saved["pending"])
+
+    def test_selected_unresolved_popup_without_resume_never_spins(self):
+        self.save_legacy("A")
+        run = self.create_run()
+        run.popup_enabled = True
+        self.web.poll.side_effect = QuizUncertain("已发送，等待核实")
+        self.interrupt.side_effect = None
+        run.retry([("intro", "A")])
+        self.interrupt.assert_called_once()
+        self.web.poll.assert_called_once()
+        self.web.resume_after_quiz.assert_not_called()
+        self.assertEqual(run.snapshot["pending"][0]["kind"], "unknown")
+
+    def test_selected_popup_first_seen_on_background_resume_waits_in_place(self):
+        self.save_legacy("A")
+        run = self.create_run()
+        run.popup_enabled = True
+        self.web.passed.side_effect = [False, True]
+        self.web.poll.side_effect = [dict(position=4, paused=True, background=True), END]
+        self.web.resume.side_effect = QuizUncertain("已发送")
+
+        def restore(reason):
+            run.report_pause(reason)
+            with self.assertRaisesRegex(Blocked, "弹题"):
+                run.report_resume()
+            self.assertTrue(run.snapshot["paused"])
+            run.report_resume()
+
+        self.interrupt.side_effect = restore
+        run.retry([("intro", "A")])
+        self.web.play.assert_called_once()
+        self.web.resume.assert_called_once()
+        self.web.resume_after_quiz.assert_called_once()
+        self.assertEqual(run.snapshot["pending"], [])
+
+    def test_selected_stop_while_popup_open_keeps_retry_and_original_cursor(self):
+        state = self.save_legacy("A")
+        run = self.create_run()
+        run.popup_enabled = True
+        self.web.poll.side_effect = [dict(position=7), VideoQuiz("弹题选项无法识别")]
+
+        def stop(reason):
+            self.assertIn("弹题选项", reason)
+            run.report_pause(reason)
+            raise StopRun
+
+        self.interrupt.side_effect = stop
+        with self.assertRaises(StopRun):
+            run.retry([("intro", "A")])
+        self.interrupt.assert_called_once()
+        saved = self.store.load("demo")
+        self.assertEqual(saved["cursor"], state["cursor"])
+        self.assertEqual(saved["pending"][0]["item_id"], "A")
+        self.assertEqual(saved["records"]["intro"]["A"]["position"], 7)
+        self.web.resume_after_quiz.assert_not_called()
 
     def test_retry_rejects_stale_and_nonvideo_targets(self):
         state = self.save_legacy("A", "Q")

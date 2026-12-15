@@ -339,7 +339,26 @@ class ChapterMediaTest(unittest.TestCase):
         for _ in range(2):
             with self.assertRaises(QuizUncertain):
                 self.adapter.poll()
+        with self.assertRaises(VideoQuiz):
+            self.adapter.resume_after_quiz()
+        player.locator(".ans-videoquiz").evaluate("box => box.hidden = true")
+        self.adapter.resume_after_quiz()
+        state = self.adapter.poll()
+        self.assertTrue(not state["paused"] or state["ended"])
         self.assertEqual(player.evaluate("sessionStorage.sent"), "1")
+
+    def test_resume_success_feedback_only_without_sending_or_answering_again(self):
+        player = self._popup()
+        self.adapter.quiz_handler = lambda q: self.fail("不应调用模型")
+        player.locator(".ans-videoquiz").evaluate("""box=>{
+            box.innerHTML='回答正确<button>继续播放</button>';
+            box.querySelector('button').onclick=()=>{
+                box.hidden=true; document.querySelector('video').play();
+            };
+        }""")
+        state = self.adapter.poll()
+        self.assertTrue(not state["paused"] or state["ended"])
+        self.assertIsNone(player.evaluate("sessionStorage.sent"))
 
     def test_popup_control_signal_aborts_before_send(self):
         player = self._popup()

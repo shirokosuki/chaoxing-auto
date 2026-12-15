@@ -29,9 +29,13 @@ _READ = r"""
             b.getAttribute('aria-label')).replace(/\s+/g,'')));
         return list.length === 1 ? list[0] : null;
     }
-    if (action === 'continue') {
+    if (action === 'continue' || action === 'result') {
         if (/回答错误|答错|回答不正确|重新学习|重新观看/.test(box.innerText) ||
-            button(/^(提交|提交答案)$/)) return null;
+            buttons.some(b=>/提交/.test(b.innerText || b.value || b.title || b.getAttribute('aria-label'))))
+            return null;
+        if (action === 'result' && (buttons.length !== 1 ||
+            get('input[type=radio],input[type=checkbox],textarea,.ans-videoquiz-opt,[role=radio],[role=checkbox]').length ||
+            !/回答正确|答对了|已通过|提交成功/.test(box.innerText))) return null;
         return button(/^(继续学习|继续播放|继续观看)$/);
     }
     if (get('img, canvas, math, textarea, input[type=text], [contenteditable=true]').length) return null;
@@ -110,9 +114,8 @@ def _snapshot(media, signature="", checkpoint=None):
         time.sleep(0.12)
 
 
-def _feedback(media, checkpoint):
+def _feedback(media, checkpoint, *, continued=False):
     deadline = time.monotonic() + 3
-    continued = False
     while True:
         checkpoint()
         state = media.evaluate(dom.VIDEO_STATE)
@@ -132,6 +135,13 @@ def answer_popup(media, answer, verify, checkpoint, sent, target):
     """answer 返回规范选项字母。用户停止、身份变化、模型错误按原有路径传递。"""
     submitted = False
     try:
+        # 重开时可能只剩成功反馈，已经没有可识别的题干或选项。
+        if _control(media, "result"):
+            verify()
+            button = _control(media, "result")
+            if button and button.is_enabled():
+                button.click(timeout=1500)
+                return _feedback(media, checkpoint, continued=True)
         row = _snapshot(media, checkpoint=checkpoint)
         signature = row["signature"]
         stamp = (target, signature)

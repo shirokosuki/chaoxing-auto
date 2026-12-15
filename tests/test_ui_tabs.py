@@ -3,6 +3,8 @@
 import os
 import sys
 import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.stdout.reconfigure(encoding="utf-8")
@@ -13,6 +15,7 @@ from PySide6.QtWidgets import QApplication
 
 from src.config.manager import ConfigManager
 from src.config.selection import SelectionStore
+from src.core.signals import signals
 from src.db.db import Database
 from src.llm.base import LLMConfig
 from src.ui.pages import build_pages
@@ -23,8 +26,11 @@ from src.ui.tabs.llm_tab import LLMTab
 from src.ui.tabs.logs_tab import LogsTab
 from src.ui.tabs.plugins_tab import PluginsTab
 from src.ui.tabs.schedule_tab import ScheduleTab
+from src.ui.theme import get_stylesheet
+from src.utils.log_privacy import redact_log_text
 
 app = QApplication.instance() or QApplication([])
+app.setStyleSheet(get_stylesheet())
 
 checks = []
 def check(name, cond):
@@ -39,6 +45,7 @@ db.save_assignment(cid_a, "作业2", "done", "r2")
 db.save_assignment(cid_b, "作业3", "todo", "r3")
 db.add_log("INFO", "测试日志一")
 db.add_log("ERROR", "测试日志二")
+db.add_log("WARN", "视频连播 · 历史记录 https://example.org/secret_path;jsessionid=secret_session")
 
 store = SelectionStore(os.path.join(tmp, "sel.json"))
 cfg_path = os.path.join(tmp, "cfg.json")
@@ -119,6 +126,64 @@ out = os.path.join(tmp, "log.txt")
 logs.export_to(out)
 check("logs 导出文件存在且含内容",
       os.path.exists(out) and "测试日志一" in open(out, encoding="utf-8").read())
+
+logs.resize(754, 620)  # 主窗口最小宽度 960，左边栏 206。
+logs.show()
+app.processEvents()
+check("logs 最小窗口容纳搜索、筛选和复制导出", logs.width() <= 754
+      and logs.search.width() > 160
+      and not logs.source_filter.geometry().intersects(logs.filter.geometry())
+      and not logs.btn_copy.geometry().intersects(logs.btn_export.geometry()))
+check("logs 默认全部来源且历史链接已隐藏", logs.source_filter.currentText() == "全部来源"
+      and "历史记录" in logs.text.toPlainText() and "secret" not in logs.text.toPlainText())
+logs.source_filter.setCurrentText("视频连播")
+signals.log.emit("ERROR", "其他模块提到视频连播 · 无关日志")
+signals.log.emit("ERROR", "视频连播 · 5.2 弹题 AI 请求失败 token=secret1 学号：secret2")
+signals.log.emit("ERROR", "视频连播 · 2.3 讨论失败 Cookie: a=secret3; b=secret4")
+app.processEvents()
+video_text = logs.text.toPlainText()
+check("logs 按前缀筛选历史和实时视频日志", "测试日志" not in video_text and "无关" not in video_text
+      and "[WARNING]" in video_text and "secret" not in video_text
+      and 0 <= video_text.find("历史记录") < video_text.find("5.2") < video_text.find("2.3"))
+logs.filter.setCurrentText("ERROR")
+check("logs 视频日志可按级别筛选", "历史记录" not in logs.text.toPlainText()
+      and "讨论失败" in logs.text.toPlainText())
+logs.search.setText("ai")
+filtered = logs.text.toPlainText()
+check("logs 来源、级别和搜索组合筛选", "弹题 AI" in filtered and "讨论失败" not in filtered)
+with patch("src.ui.tabs.logs_tab.QApplication") as app_mock:
+    logs.btn_copy.click()
+    app_mock.clipboard.return_value.setText.assert_called_once_with(filtered)
+    check("logs 复制反馈", logs.btn_copy.text() == "已复制" and logs._copy_timer.isActive())
+    logs._copy_timer.timeout.emit()
+    check("logs 复制提示复原", logs.btn_copy.text() == "复制当前结果")
+logs.export_to(out)
+check("logs 导出与当前脱敏内容一致", Path(out).read_text(encoding="utf-8") == filtered + "\n")
+logs.search.setText("secret")
+check("logs 脱敏前内容不可搜索且空结果禁用操作", not logs.text.toPlainText()
+      and not logs.btn_copy.isEnabled() and not logs.btn_export.isEnabled())
+logs.search.clear()
+logs.source_filter.setCurrentText("全部来源")
+check("logs 切回全部来源仍保留级别", "测试日志二" in logs.text.toPlainText()
+      and "测试日志一" not in logs.text.toPlainText() and logs.btn_copy.isEnabled())
+logs.hide()
+
+raw = ("视频连播 · 请求失败 Authorization: Basic sensitive1\n"
+       '设置 {"api_key": "sensitive2", "password": "sensitive3 secret"}\n'
+       "uid=sensitive4 clazzId=sensitive5 bearer sensitive6+/= sk-sensitive7\n"
+       "https://example.org/?key=sensitive8\nCookie: a=sensitive9; b=sensitive10")
+masked = redact_log_text(raw)
+check("logs 脱敏保留来源、屏蔽凭据且可重复执行", masked.startswith("视频连播 · 请求失败")
+      and "sensitive" not in masked and "secret" not in masked and redact_log_text(masked) == masked)
+legacy = ("视频连播 · 密钥sk-secret1 认证Bearer secret2 API Key: secret3\n"
+          "用户密码：secret4 帐号=secret5 sessionid=secret6\n"
+          'cookies: {"_uid": "secret7", "_d": "secret8"}')
+logs.append("ERROR", legacy)
+logs.search.setText("密钥")
+logs.export_to(out)
+check("logs 紧邻中文的凭据及旧版登录字段在显示、导出时脱敏",
+      "视频连播 · 密钥" in logs.text.toPlainText() and "secret" not in logs.text.toPlainText()
+      and "secret" not in Path(out).read_text(encoding="utf-8"))
 
 # 8. plugins 占位
 plugins = widgets["plugins"]

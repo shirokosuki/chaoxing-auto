@@ -33,8 +33,9 @@ class VideoRun:
     """在同一工作线程内按小节扫描并播放，避免为统计总数预先打开整门课程。"""
 
     def __init__(self, browser, scope, store, emit, checkpoint, interrupt,
-                 timing=Timing(), clock=monotonic, wait=sleep, *, tasks=None, popup_enabled=False):
+                 timing=Timing(), clock=monotonic, wait=sleep, *, tasks=None, popup_enabled=False, log=None):
         self.web = browser
+        self.log = log or (lambda level, message: None)
         self.store, self.emit, self.scope = store, emit, scope
         self.checkpoint, self.interrupt = checkpoint, interrupt
         self.timing, self.clock, self.wait = timing, clock, wait
@@ -53,6 +54,7 @@ class VideoRun:
         self.incomplete = False
         self.complete = False
         self.playing = False
+        self._waiting_quiz = False
         self.last_saved = self.last_motion = self.clock()
         self.snapshot = dict(scope=scope, status="读取章节", message="", chapter="", title="",
                              position=0, duration=0, paused=False, finished=False)
@@ -62,6 +64,13 @@ class VideoRun:
         self._previous.update(done=saved.get("done", 0), total=saved.get("total", 0),
                               complete_scan=saved.get("complete_scan", False))
         self._selective = False
+
+    def log_video(self, level, message):
+        # 仅用于视频。章节任务的标题可能就是完整的讨论题干。
+        chapter, title = self.snapshot["chapter"], self.snapshot["title"]
+        position = int(seconds(self.snapshot["position"]))
+        when = f"{position // 60:02d}:{position % 60:02d}" if position else ""
+        self.log(level, " · ".join(p for p in (chapter, title, when, message) if p))
 
     def publish(self, status=None, message="", *, save=True, **changes):
         if self._selective:
@@ -94,15 +103,31 @@ class VideoRun:
         self.emit(self.snapshot.copy())
 
     def report_pause(self, reason):
-        if self.playing:
+        if self.playing or self._waiting_quiz:
             self.web.pause()
+            self.log_video("WARN" if reason else "INFO", "已暂停。" + reason)
+        else:
+            self.log("WARN" if reason else "INFO", "已暂停。" + reason)
         self.publish("已暂停", reason or "已保留当前页面，点击继续播放即可恢复。", paused=True)
 
     def report_resume(self):
+        if self.playing or self._waiting_quiz:
+            try:
+                if self._waiting_quiz:
+                    self.web.resume_after_quiz()
+                else:
+                    self.web.resume()
+            except (VideoQuiz, QuizUncertain) as exc:
+                if not self._selective:
+                    raise
+                self._waiting_quiz = True
+                raise Blocked("弹题或答题结果仍在显示，请在播放窗口处理后再继续。") from exc
+            self._waiting_quiz = False
+            self.log_video("INFO", "已恢复原播放器。")
+        else:
+            self.log("INFO", "正在恢复任务。")
         self.last_motion = self.clock()
         self.publish("正在恢复", paused=False)
-        if self.playing:
-            self.web.resume()
 
     def _delay(self, duration):
         end = self.clock() + duration
@@ -116,12 +141,22 @@ class VideoRun:
             self.checkpoint()
             try:
                 return operation(*args, **kwargs)
-            except VideoQuiz:
-                if not self._selective or self.popup_enabled:
-                    raise
-                self.interrupt("重播遇到弹题，请在播放窗口作答后点击「继续播放」。")
             except Blocked as err:
                 self.interrupt(str(err))
+
+    def _wait_for_quiz(self, exc):
+        if not self._selective:
+            raise exc
+        reason = ("弹题已有发送记录，助手不会重复提交。" if isinstance(exc, QuizUncertain)
+                  else str(exc))
+        self._waiting_quiz = True
+        try:
+            self.interrupt(reason + "请在播放窗口核对并处理提示，再点击「继续播放」。")
+            # 只有在原播放器上明确恢复后才能再次轮询，避免中断未生效时空转。
+            if self._waiting_quiz:
+                raise exc
+        finally:
+            self._waiting_quiz = False
 
     def _issue(self, chapter, item, reason, kind):
         key = (chapter.key, item.key if item else "")
@@ -138,19 +173,34 @@ class VideoRun:
                                               else "暂未确认类型，可重新识别。")
         if kind == "unknown":
             self.incomplete = True
+        if kind != "other":
+            label = "待核实" if kind == "unknown" else "待处理"
+            title = item.title if item and item.kind in ("video", "ordinary") else ""
+            self.log("WARN", " · ".join(p for p in (chapter.title, title, label, reason) if p))
 
     def _watch(self, chapter, item, record):
-        self._call(self.web.play, chapter, item)
+        label = "正在重播" if self._selective else ("正在补播" if record.get("retry") else "正在连播")
+        self.log_video("INFO", label)
+        try:
+            self._call(self.web.play, chapter, item)
+        except (VideoQuiz, QuizUncertain) as exc:
+            # 续播点可能一打开就显示上次的题。处理后直接读取原播放器，不重开任务。
+            self._wait_for_quiz(exc)
         self.playing = True
         prev = None
         started = self.clock()
         self.last_motion = self.clock()
         try:
             while True:
-                info = self._call(self.web.poll)
+                try:
+                    info = self._call(self.web.poll)
+                except (VideoQuiz, QuizUncertain) as exc:
+                    self._wait_for_quiz(exc)
+                    continue
                 current = seconds(info.get("position"))
                 record["position"] = current
-                label = "正在重播" if self._selective else ("正在补播" if record.get("retry") else "正在连播")
+                if self.snapshot["status"] == "处理视频弹题" and (not info.get("paused") or info.get("ended")):
+                    self.log_video("INFO", "弹题已关闭，视频已恢复。")
                 self.publish(label,
                              position=current, duration=seconds(info.get("duration")),
                              save=self.clock() - self.last_saved >= self.timing.save)
@@ -211,6 +261,7 @@ class VideoRun:
         try:
             self._watch(chapter, item, record)
             self.ordinary_completed.add(resource)
+            self.log_video("INFO", "普通视频已在本机播完。")
             record.clear()
         except NeedsUser as exc:
             self.web.pause()
@@ -265,6 +316,7 @@ class VideoRun:
                     record["ended"] = True
                 passed = self._verify(chapter, item)
                 if passed is True:
+                    self.log_video("INFO", "平台已确认视频达标。")
                     self.index[key] = True
                     record.clear()
                     return
@@ -276,6 +328,7 @@ class VideoRun:
                     self._issue(chapter, item, record["deferred"], "failed")
                     return
                 record.update(retry=True, ended=False)
+                self.log_video("WARN", "复查后仍未达标，准备补播一次。")
                 self.publish("准备补播", "复查后仍未达标，本视频只自动补播一次。")
         except NeedsUser as err:
             self.web.pause()
@@ -390,6 +443,7 @@ class VideoRun:
     def _unresolved(self, key, reason):
         # 定位失败保留用户原来看到的题名和标识，不能用序号或相似标题替代。
         self.issues[key] = dict(self.issues[key], kind="unknown", reason=reason)
+        self.log("WARN", f"{self.issues[key].get('chapter', '')} · 重播待核实 · {reason}")
         self.incomplete = True
 
     def _retry_item(self, chapter, item):
@@ -595,7 +649,9 @@ class VideoRun:
         if entry.action == "replay":
             if key in self.issues:
                 self._unresolved(key, reason)
+            return
         elif entry.action in ("legacy", "rescan"):
+            row = self.issues.get(key, {})
             if key in self.issues:
                 self.issues[key]["reason"] = reason
         else:
@@ -604,6 +660,7 @@ class VideoRun:
                     and row["section_id"] == entry.section and row["item_id"] == entry.item):
                 self.tasks.store.save(dict(row, reason=reason))
                 self.tasks.rows = self.tasks.store.summaries()
+        self.log("WARN", f"{row.get('chapter', '')} · 所选任务未处理 · {reason}")
 
     def _batch_items(self, chapter, entries):
         # 页签切换和多卷加载有时晚于目录高亮。仅在分派任务之前补读一次，不重试提交。
