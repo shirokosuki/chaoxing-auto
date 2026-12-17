@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QHBoxLa
                                QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QTableWidget,
                                QTableWidgetItem, QVBoxLayout)
 
+from src.core.choice_answers import option_lines
 from src.ui.theme import icon
 from src.ui.widgets.common import Card, FlatButton, PageHeader
 
@@ -22,7 +23,7 @@ def _question_text(row):
     parts = [stem]
     if isinstance(options, list) and options:
         parts.append("")
-        parts.extend(str(option) for option in options)
+        parts.extend(option_lines([str(option) for option in options]))
     return "\n".join(parts)
 
 

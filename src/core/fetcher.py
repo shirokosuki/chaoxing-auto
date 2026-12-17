@@ -4,6 +4,8 @@ import re
 import base64
 from typing import List, Dict, Optional
 
+from src.core.assignment_dom import read_block
+
 
 class Question:
     def __init__(self, qid="", type_name="", type_code="", stem="", options=None, images=None):
@@ -20,13 +22,6 @@ class Question:
             "id": self.id, "type": self.type_name, "type_code": self.type_code,
             "stem": self.stem, "options": self.options, "images": self.images,
         }
-
-
-def _clean_stem(text: str) -> str:
-    """去掉 'N.' 与 '(题型)' 前缀，保留题干正文。"""
-    t = re.sub(r"^\s*\d+\s*\.", "", text).strip()
-    t = re.sub(r"^\s*[\(（][^\)）]*[\)）]\s*", "", t).strip()
-    return re.sub(r"\s+", " ", t)
 
 
 def _resolve_image_url(src: str, page_url: str) -> str:
@@ -54,55 +49,19 @@ class QuestionFetcher:
     def parse(self, page) -> List[Question]:
         """解析页面中的所有题目块 div.questionLi。"""
         questions: List[Question] = []
-        blocks = page.query_selector_all("div.questionLi")
-        for blk in blocks:
-            try:
-                qid = blk.get_attribute("data") or ""
-
-                # 题型名称（从题干 h3 的 span.colorShallow，或 typename 属性）
-                type_name = blk.get_attribute("typename") or ""
-                span = blk.query_selector("h3.mark_name span.colorShallow")
-                if span:
-                    type_name = re.sub(r"[()（）]", "", span.inner_text().strip()) or type_name
-
-                # 题干
-                stem = ""
-                h3 = blk.query_selector("h3.mark_name")
-                if h3:
-                    stem = _clean_stem(h3.inner_text())
-
-                # answer 类型码
-                type_code = ""
-                tinput = blk.query_selector("input[id^='answertype']")
-                if tinput:
-                    type_code = tinput.get_attribute("value") or ""
-
-                # 选项（选择/判断类）
-                options: List[str] = []
-                for opt in blk.query_selector_all("li, div.choice, div.pc-QuesAnswerLst-listItem, .num_option"):
-                    cls = opt.get_attribute("class") or ""
-                    if not ("choice" in cls or "option" in cls or "num_option" in cls or "QuesAnswer" in cls):
-                        continue
-                    txt = opt.inner_text().strip()
-                    if txt and txt not in options:
-                        options.append(txt)
-
-                # 题目配图（仅本题块内，过滤 UI 图标如 /images/ 下的资源）
-                images: List[str] = []
-                for img in blk.query_selector_all("img"):
-                    src = (img.get_attribute("src")
-                           or img.get_attribute("data-original")
-                           or img.get_attribute("data-src") or "")
-                    resolved = _resolve_image_url(src, page.url)
-                    low = resolved.lower()
-                    if not resolved or "/images/" in low or "popclose" in low or "verify" in low:
-                        continue
-                    if resolved not in images:
-                        images.append(resolved)
-
-                questions.append(Question(qid, type_name, type_code, stem, options, images))
-            except Exception:
-                continue
+        for blk in page.query_selector_all("div.questionLi:visible"):
+            # 不能静默漏掉解析失败的题，否则引擎会把部分回填当作全卷成功。
+            row = read_block(blk)
+            images: List[str] = []
+            for src in row["images"]:
+                resolved = _resolve_image_url(src, page.url)
+                low = resolved.lower()
+                if not resolved or "/images/" in low or "popclose" in low or "verify" in low:
+                    continue
+                if resolved not in images:
+                    images.append(resolved)
+            questions.append(Question(row["id"], row["name"], row["code"], row["stem"],
+                                      row["options"], images))
         return questions
 
     def fetch_images(self, page, question: Question) -> int:

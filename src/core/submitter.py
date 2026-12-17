@@ -10,7 +10,7 @@
 - 简答/主观 4（UEditor 富文本）
 
 回填策略：
-- 选择/判断：把答案字母（A / ABC）或「对/错」映射到 input[radio|checkbox] 下标并 check()。
+- 选择/判断：按题内选项顺序点击差异项，核对选中状态和页面保存值。
 - 填空：按 | ｜ ; ； , ， 、 与换行 切分答案，依次 fill 文本框。
 - 主观题：公式通过本题 UEditor 的 TEX 弹窗插入。仅纯文本可回退到 textarea。
 
@@ -18,10 +18,13 @@
 可能弹 #workpop 确认框，可选自动点 #popok。
 """
 import re
+from time import monotonic
 from typing import Dict, List
 
-from playwright.sync_api import Page
+from playwright.sync_api import Error as PlaywrightError, Page
 
+from src.core.assignment_dom import choice_target, read_block, selected_indices, type_code
+from src.core.choice_answers import parse_choice, truth_value
 from src.core.fetcher import Question
 from src.core.drafts import DraftGuard
 from src.core.latex import split_latex
@@ -43,11 +46,11 @@ class Submitter:
     # ---------- 题型判定 ----------
     @staticmethod
     def is_choice(q: Question) -> bool:
-        return ("选择" in (q.type_name or "")) or (q.type_code in ("0", "1"))
+        return type_code(q.type_name, q.type_code) in ("0", "1") or "选择" in (q.type_name or "")
 
     @staticmethod
     def is_judge(q: Question) -> bool:
-        return ("判断" in (q.type_name or "")) or (q.type_code == "3")
+        return type_code(q.type_name, q.type_code) == "3"
 
     @staticmethod
     def is_blank(q: Question) -> bool:
@@ -56,31 +59,49 @@ class Submitter:
     # ---------- 回填入口 ----------
     def fill(self, page: Page, questions: List[Question], answers: Dict[str, str], *, before_write=None) -> int:
         """回填答案。answers: {qid: answer_text}。返回成功回填的题数。"""
-        filled = 0
+        # 先校验整份作业的客观题答案，避免因后面的答案格式错误而留下半份草稿。
+        jobs = []
         for q in questions:
             ans = (answers.get(q.id) or "").strip()
             if not ans:
                 continue
-            if before_write:
-                before_write()
-            if self._fill_question(page, q, ans, before_write):
-                filled += 1
-        return filled
+            indices = None
+            if q.options and (self.is_choice(q) or self.is_judge(q)):
+                try:
+                    indices = parse_choice(ans, q.options, type_code(q.type_name, q.type_code) or "0")
+                except ValueError as error:
+                    if self.strict:
+                        raise FillError(f"题 {q.id}（{q.type_name}）答案无效：{error}") from error
+                    continue
+            jobs.append((q, ans, indices))
+        return sum(self._fill_question(page, q, ans, before_write, indices) for q, ans, indices in jobs)
 
-    def _fill_question(self, page: Page, q: Question, ans: str, before_write) -> bool:
-        blk = page.query_selector(f"div.questionLi[id='question{q.id}']")
+    def _fill_question(self, page: Page, q: Question, ans: str, before_write, indices=None) -> bool:
+        blk = page.query_selector(
+            f"div.questionLi:visible:is([id='question{q.id}'],[id='question_{q.id}'],"
+            f"[data='{q.id}'],[data-question-id='{q.id}'])")
         if not blk:
-            blk = page.query_selector(f"div.questionLi[data='{q.id}']")
+            blk = page.query_selector(
+                f"div.questionLi:visible:has(input:is([id='answertype{q.id}'],[name='answertype{q.id}']))")
         if not blk:
             if self.strict:
                 raise FillError(
                     f"找不到题目元素 question{q.id}（data={q.id}），页面结构可能已变化")
             return False
+        if self.is_choice(q) or self.is_judge(q):
+            try:
+                self._fill_choice(page, blk, q, ans, indices, before_write)
+                return True
+            except (ValueError, PlaywrightError) as error:
+                if self.strict:
+                    reason = str(error) if isinstance(error, ValueError) else "无法点击或读取选项"
+                    raise FillError(f"题 {q.id}（{q.type_name}）回填失败：{reason}") from error
+                return False
+        if before_write:
+            before_write()
         try:
             if self.is_blank(q):
                 ok = self._fill_blank(page, blk, q.id, ans, before_write)
-            elif self.is_choice(q) or self.is_judge(q):
-                ok = self._fill_choice(blk, ans)
             else:
                 ok = self._fill_editor(page, blk, f"answer{q.id}", split_latex(ans), before_write)
         except TexEditorError as error:
@@ -96,45 +117,61 @@ class Submitter:
     # ---------- 单选/多选/判断 ----------
     @staticmethod
     def _parse_indices(ans: str) -> set:
-        raw = (ans or "").strip()
-        a = raw.upper().replace(" ", "")
-        if not a:
+        """兼容旧调用。真实回填使用当前题型和实际选项。"""
+        try:
+            if truth_value(ans or "") is not None:
+                return parse_choice(ans, ["对", "错"], "3")
+            return parse_choice(ans, [""] * len(Submitter.LETTERS), "1")
+        except ValueError:
             return set()
-        # 判断题答案优先：对/错/√/×/T/F
-        if a in ("对", "√", "正确", "T", "TRUE", "YES", "Y"):
-            return {0}
-        if a in ("错", "×", "错误", "F", "FALSE", "NO", "N"):
-            return {1}
-        # 纯字母：A / ABC / ABD
-        if re.fullmatch(r"[A-J]+", a):
-            return {Submitter.LETTERS.index(c) for c in a}
-        # 纯/含数字：0 / 1,2,3
-        nums = re.findall(r"[0-9]+", raw)
-        if nums:
-            return {int(n) for n in nums}
-        # 兜底：从答案里抠字母（如「答案选B」）
-        letters = re.findall(r"[A-J]", a)
-        if letters:
-            return {Submitter.LETTERS.index(c) for c in letters}
-        return set()
 
-    def _fill_choice(self, blk, ans: str) -> bool:
-        idxs = self._parse_indices(ans)
-        if not idxs:
-            return False
-        inputs = blk.query_selector_all("input[type='radio'], input[type='checkbox']")
-        if not inputs:
-            return False
-        done = False
-        for i, inp in enumerate(inputs):
-            if i in idxs:
+    def _fill_choice(self, page, blk, q, ans, indices, before_write):
+        row = read_block(blk)
+        code = type_code(q.type_name, q.type_code) or row["code"]
+        if row["id"] != q.id or row["code"] != code:
+            raise ValueError("页面题号或题型已变化")
+        if len(row["options"]) < 2:
+            raise ValueError("未找到完整的选项行")
+        # 保留旧接口对无标签原生输入框的支持，正文由外部调用方提供。
+        bare = row["bareInputs"] and not any(row["options"])
+        if not bare and q.stem and q.stem != row["stem"]:
+            raise ValueError("题干已变化")
+        if q.options and (len(q.options) != len(row["options"]) or (not bare and q.options != row["options"])):
+            raise ValueError("选项内容或顺序已变化")
+        if indices is None:
+            indices = parse_choice(ans, row["options"], code)
+        current = selected_indices(row)
+        # 学习通的单选重复点击会取消。多选先清掉多余项，再补缺项。
+        changes = sorted(current - indices) if code == "1" else []
+        changes.extend(sorted(indices - current))
+        if not changes and current != indices:
+            raise ValueError("单选题存在多个已选项")
+        for i in changes:
+            target = choice_target(blk, i)
+            if target is None:
+                raise ValueError("选项已禁用或不可用")
+            try:
+                if before_write:
+                    before_write()
+                target.click(timeout=min(self.timeout, 3000))
+            finally:
+                target.dispose()
+            expected = current ^ {i} if code == "1" else {i}
+            deadline = monotonic() + min(self.timeout, 1000) / 1000
+            while True:
+                updated = read_block(blk)
+                if any(updated[k] != row[k] for k in ("id", "code", "stem", "options", "keys")):
+                    raise ValueError("点击期间题目或选项已变化")
                 try:
-                    if not inp.is_checked():
-                        inp.check()
-                    done = True
-                except Exception:
-                    pass
-        return done
+                    current = selected_indices(updated)
+                    if current == expected:
+                        break
+                except ValueError:
+                    if monotonic() >= deadline:
+                        raise
+                if monotonic() >= deadline:
+                    raise ValueError("点击后选中结果与预期不一致")
+                page.wait_for_timeout(50)
 
     # ---------- 填空 ----------
     def _fill_blank(self, page, blk, qid, ans: str, before_write) -> bool:

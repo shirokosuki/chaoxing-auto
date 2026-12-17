@@ -100,7 +100,7 @@ class EngineControlsTest(unittest.TestCase):
             {"title": "Test", "work_id": "2", "answer_url": "about:blank"},
             {"title": "Other", "answer_url": "about:blank"},
         ]
-        eng.fetcher.parse.return_value = [Question("1", "单选题", "0", "1+1=?")]
+        eng.fetcher.parse.return_value = [Question("1", "单选题", "0", "1+1=?", ["2", "3"])]
         eng._reviewer.answer_and_cache.return_value = [SimpleNamespace(answer="A")]
         eng.submitter.fill.return_value = 1
         self.errors = []

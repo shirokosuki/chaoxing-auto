@@ -20,11 +20,12 @@ PAGE = """<!doctype html><meta charset="utf-8">
 <script>
     window.wrong = [];
     window.formulas = [];
+    window.previewInputs = [];
     function submitValidate() { wrong.push('提交'); }
 </script>"""
 
 
-INSTALL = r"""({framed, failAt, blanks, preview, wrongLatex}) => {
+INSTALL = r"""({framed, failAt, blanks, preview, wrongLatex, missPreviewAt, rebuildAt, lateImageAt}) => {
     const editors = {};
     window.UE = {instants: editors, getEditor: key => editors[key]};
 
@@ -83,6 +84,9 @@ INSTALL = r"""({framed, failAt, blanks, preview, wrongLatex}) => {
                 clearTimeout(timer);
                 output.replaceChildren();
                 if (!preview || !input.value.trim()) return;
+                const n = formulas.length + 1;
+                previewInputs[n] = (previewInputs[n] || 0) + 1;
+                if (n === missPreviewAt && previewInputs[n] === 1) return;
                 // 预览是延迟渲染的。确认按钮则从弹窗出现时起就可见。
                 timer = setTimeout(() => {
                     output.innerHTML = '<svg width="48" height="18" viewBox="0 0 48 18">' +
@@ -108,9 +112,16 @@ INSTALL = r"""({framed, failAt, blanks, preview, wrongLatex}) => {
                 img.className = 'ans-formula-moudle';
                 img.dataset.latex = latex;
             }
-            img.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+            img.src = formulas.length === lateImageAt ? 'https://tex.invalid/formula.svg' :
+                'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
             range.deleteContents();
             range.insertNode(img);
+            if (formulas.length === rebuildAt) {
+                // 模拟 UEditor 重建已有图片。节点身份变化，原有顺序、文字和公式不变。
+                for (const old of editor.body.querySelectorAll('img')) {
+                    if (old !== img) old.replaceWith(old.cloneNode(true));
+                }
+            }
             range.setStartAfter(img);
             range.collapse(true);
             wrap(editor.document, range).select();
@@ -228,9 +239,12 @@ class TexEditorTest(unittest.TestCase):
     def tearDown(self):
         self.assertEqual([], self.page.evaluate("window.wrong"), "误点了提交或页面上的同名确认按钮")
 
-    def install(self, framed=True, fail_at=0, blanks=False, preview=True, wrong_latex=False):
+    def install(self, framed=True, fail_at=0, blanks=False, preview=True, wrong_latex=False,
+                miss_preview_at=0, rebuild_at=0, late_image_at=0):
         self.page.evaluate(INSTALL, {"framed": framed, "failAt": fail_at, "blanks": blanks,
-                                     "preview": preview, "wrongLatex": wrong_latex})
+                                     "preview": preview, "wrongLatex": wrong_latex,
+                                     "missPreviewAt": miss_preview_at, "rebuildAt": rebuild_at,
+                                     "lateImageAt": late_image_at})
 
     def fill(self, answers):
         questions = [Question(qid, "简答题", "4", "离线题目") for qid in answers]
@@ -280,10 +294,56 @@ class TexEditorTest(unittest.TestCase):
         self.assertEqual(1, self.fill({"2": r"取值范围为 $0 < x < 1$，保留 <b>文字</b>。"}))
         self.check_editor("2", "取值范围为 ⟦1⟧，保留 <b>文字</b>。", ["0 < x < 1"])
 
+    def test_seventh_preview_retries_input_without_repeating_confirm(self):
+        self.install(miss_preview_at=7)
+        latex = [r"c=\lambda\nu", r"E=h\nu", r"E=\frac{hc}{\lambda}", r"n=2", r"m=3",
+                 r"1000\ \text{Å}", r"2000\ \text{Å}", r"\lambda_2=2\lambda_1"]
+        source = "，".join(rf"\({formula}\)" for formula in latex) + "。"
+        self.assertEqual(1, self.fill({"2": source}))
+        self.assertGreaterEqual(self.page.evaluate("previewInputs[7]"), 2)
+        self.check_editor("2", "⟦1⟧，⟦2⟧，⟦3⟧，⟦4⟧，⟦5⟧，⟦6⟧，⟦7⟧，⟦8⟧。", latex)
+
+    def test_editor_recreates_earlier_images_when_inserting_next_formula(self):
+        self.install(rebuild_at=3)
+        self.assertEqual(1, self.fill({"2": r"甲 \(a\)，乙 \(b\)，再用 \(a\)。"}))
+        self.check_editor("2", "甲 ⟦1⟧，乙 ⟦2⟧，再用 ⟦3⟧。", ["a", "b", "a"])
+
+    def test_changed_earlier_formula_is_not_a_harmless_rebuild(self):
+        self.install(rebuild_at=2)
+        self.page.evaluate("""() => {
+            const ed = UE.getEditor('answer2');
+            ed.fireEvent = () => {
+                if (formulas.length === 2)
+                    ed.body.querySelector('img').setAttribute('data', escape(JSON.stringify('changed')));
+                ed.sync();
+            };
+        }""")
+        before = self.page.evaluate(SNAPSHOT, "2")
+        with self.assertRaises(FillError):
+            self.fill({"2": r"甲 \(a\)，乙 \(b\)。"})
+        self.assertEqual(before, self.page.evaluate(SNAPSHOT, "2"))
+        self.assertEqual([["2", "a"], ["2", "b"]], self.page.evaluate("window.formulas"))
+
+    def test_image_becomes_available_after_dialog_closes(self):
+        requests = []
+
+        def serve_image(route):
+            requests.append(route.request.url)
+            if len(requests) == 1:
+                return route.fulfill(status=404)
+            route.fulfill(content_type="image/svg+xml",
+                          body='<svg xmlns="http://www.w3.org/2000/svg" width="48" height="18"/>')
+
+        self.page.route("https://tex.invalid/formula.svg", serve_image)
+        self.install(late_image_at=1)
+        self.assertEqual(1, self.fill({"2": r"结果 \(a=b\)"}))
+        self.assertGreaterEqual(len(requests), 2)
+        self.check_editor("2", "结果 ⟦1⟧", ["a=b"])
+
     def test_second_render_failure_restores_previous_draft(self):
         self.install(fail_at=2)
         before = self.page.evaluate(SNAPSHOT, "2")
-        with self.assertRaises(FillError):
+        with self.assertRaisesRegex(FillError, r"第\s*2\s*个公式.*图片"):
             self.fill({"2": r"第一式 \(x=1\)，第二式 \(y=2\)。"})
         self.assertEqual([["2", "x=1"], ["2", "y=2"]], self.page.evaluate("window.formulas"))
         self.assertEqual(before, self.page.evaluate(SNAPSHOT, "2"))
@@ -291,10 +351,39 @@ class TexEditorTest(unittest.TestCase):
     def test_no_svg_preview_never_confirms(self):
         self.install(preview=False)
         before = self.page.evaluate(SNAPSHOT, "2")
-        with self.assertRaises(FillError):
+        with self.assertRaisesRegex(FillError, r"第\s*1\s*个公式.*预览"):
             self.fill({"2": r"结果 \(x=1\)"})
         self.assertEqual([], self.page.evaluate("window.formulas"))
         self.assertEqual(before, self.page.evaluate(SNAPSHOT, "2"))
+
+    def test_upload_alert_is_reported_without_a_second_confirmation(self):
+        self.install(fail_at=1)
+        before = self.page.evaluate(SNAPSHOT, "2")
+        self.page.evaluate("""() => {
+            document.querySelector('#question2 .edui-button-body').addEventListener('click', () => {
+                const doc = document.querySelector('.edui-dialog iframe').contentDocument;
+                doc.querySelector('.confirmBtn').addEventListener('click',
+                    () => setTimeout(() => alert('公式生成失败！'), 50));
+            });
+        }""")
+        with self.assertRaisesRegex(FillError, "第 1 个公式.*生成或上传失败"):
+            self.fill({"2": r"结果 \(x=1\)"})
+        self.assertEqual([["2", "x=1"]], self.page.evaluate("window.formulas"))
+        self.assertEqual(before, self.page.evaluate(SNAPSHOT, "2"))
+
+    def test_dialog_prefilled_before_preview_never_overwrites_existing_formula(self):
+        self.install()
+        self.page.evaluate("""() => {
+            document.querySelector('#question2 .edui-button-body').addEventListener('click', () => {
+                const doc = document.querySelector('.edui-dialog iframe').contentDocument;
+                doc.querySelector('textarea').value = 'old';
+            });
+        }""")
+        with self.assertRaisesRegex(FillError, "已有公式"):
+            self.fill({"2": r"结果 \(x=1\)"})
+        self.assertEqual([], self.page.evaluate("window.formulas"))
+        field = self.page.frame_locator(".edui-dialog iframe").locator("textarea")
+        self.assertEqual("old", field.input_value())
 
     def test_image_with_wrong_latex_restores_draft(self):
         self.install(wrong_latex=True)

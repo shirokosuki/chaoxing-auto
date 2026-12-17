@@ -8,7 +8,8 @@ import tempfile
 
 SUITES = (
     "test_db", "test_config", "test_factory_local", "test_llm_retry",
-    "test_review_answer", "test_safe_config", "test_selection_safe",
+    "test_review_answer", "test_choice_answers", "test_assignment_choices",
+    "test_safe_config", "test_selection_safe",
     "test_engine_controls", "test_ui_smoke", "test_ui_tabs", "test_desktop_session",
     "test_phase8", "test_answer_history", "test_latex", "test_portable_zip",
     "test_video_storage", "test_video_browser", "test_video_media", "test_video_ui",

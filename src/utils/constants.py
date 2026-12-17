@@ -6,7 +6,7 @@ from src.utils.paths import (
 )
 
 APP_NAME = "学习通自动作业助手"
-APP_VERSION = "1.3.7"
+APP_VERSION = "1.3.9"
 ORG_NAME = "ChaoxingAuto"
 
 DATA_DIR = str(DATA_DIR)
